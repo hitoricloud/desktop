@@ -61,7 +61,8 @@ pub struct Server {
 /// Dial `address:port` with `sni` to reach the exit through cascade entry `node`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
-    pub protocol: Protocol,
+    /// `None`: an inbound the app does not connect to (XHTTP); only its measurement counts.
+    pub protocol: Option<Protocol>,
     pub node: &'static str,
     pub address: String,
     pub port: u16,
@@ -104,7 +105,7 @@ impl Server {
         if p != want && want != Protocol::Hy2 {
             return None;
         }
-        let e = self.entries.iter().find(|e| e.protocol == p && e.node == via.node)?;
+        let e = self.entries.iter().find(|e| e.protocol == Some(p) && e.node == via.node)?;
         let mut o = outbound.clone();
         let settings = &mut o["settings"];
         let target = if settings["vnext"].is_array() { &mut settings["vnext"][0] } else if settings["servers"].is_array() { &mut settings["servers"][0] } else { settings };
@@ -119,13 +120,14 @@ impl Server {
         Some(o)
     }
 
-    /// What `via`'s node measured to this exit: the fastest of its entries, `Some(None)` when none reached it, `None`
-    /// when it reported nothing.
-    pub fn reach(&self, via: &Server) -> Option<Option<u32>> {
+    /// What `via`'s node measured to this exit's inbound for transport `p` (any inbound when it measured none for
+    /// `p`): the fastest, `Some(None)` when none answered, `None` when it reported nothing.
+    pub fn reach(&self, via: &Server, p: Protocol) -> Option<Option<u32>> {
         if via.node.is_empty() {
             return None;
         }
-        let got: Vec<Option<u32>> = self.entries.iter().filter(|e| e.node == via.node).filter_map(|e| e.rtt).collect();
+        let measured = |only: bool| -> Vec<Option<u32>> { self.entries.iter().filter(|e| e.node == via.node && (!only || e.protocol == Some(p))).filter_map(|e| e.rtt).collect() };
+        let got = Some(measured(true)).filter(|g| !g.is_empty()).unwrap_or_else(|| measured(false));
         got.iter().flatten().min().map(|ms| Some(*ms)).or_else(|| (!got.is_empty()).then_some(None))
     }
 
@@ -218,15 +220,13 @@ pub fn plan_cascades(p: Protocol, auto: bool) {
         let failed = |s: &Server| s.has(p) && direct.get(&(s.id, p)) == Some(&false);
         for x in &all {
             let reached = (!published || x.has(p)) && !matches!(pings.get(x.id), Some(None)) && !failed(x);
-            if reached || x.chainable(p).is_none() {
-                continue;
-            }
+            let Some((q, _)) = x.chainable(p).filter(|_| !reached) else { continue };
             let best = all
                 .iter()
                 .filter(|e| e.id != x.id && e.carries(p) && !failed(e))
                 .filter_map(|e| {
                     let ping = pings.get(e.id).copied().flatten()?;
-                    match x.reach(e) {
+                    match x.reach(e, q) {
                         Some(Some(rtt)) => Some(((0, ping + 2 * rtt), Cascade { via: e, ms: Some(ping + 2 * rtt) })),
                         None if x.listed(e) => Some(((1, ping), Cascade { via: e, ms: None })),
                         _ => None,
@@ -822,11 +822,11 @@ mod tests {
         assert_eq!(ids(Protocol::Hmc), ["o-ee-1"], "nothing publishes it: every server stays");
 
         // Cascades: what the backend's nodes measured between themselves decides which server carries which exit.
-        let at = |n: &'static str, rtt: Option<Option<u32>>| Entry { protocol: Protocol::Tls, node: n, address: String::new(), port: 443, sni: String::new(), rtt };
+        let at = |n: &'static str, rtt: Option<Option<u32>>| Entry { protocol: Some(Protocol::Tls), node: n, address: String::new(), port: 443, sni: String::new(), rtt };
         let with = |s: Server, n: &'static str, entries: Vec<Entry>| Server { node: n, entries, ..s };
         set_servers(vec![
             with(node("c-ee-1", "EE", &[Protocol::Hmc, Protocol::Tls]), "EE-1", vec![]),
-            with(node("c-de-2", "DE", &[Protocol::Tls]), "DE-2", vec![at("EE-1", Some(Some(10))), at("LV-1", Some(None)), at("FI-5", None)]),
+            with(node("c-de-2", "DE", &[Protocol::Tls, Protocol::Grpc]), "DE-2", vec![at("EE-1", Some(Some(10))), Entry { protocol: Some(Protocol::Grpc), ..at("EE-1", Some(None)) }, at("LV-1", Some(None)), at("FI-5", None)]),
             with(node("c-lv-1", "LV", &[Protocol::Hmc]), "LV-1", vec![]),
             with(node("c-fr-3", "FR", &[Protocol::Tls]), "FR-3", vec![]),
             with(node("c-us-4", "US", &[Protocol::Hmc, Protocol::Tls]), "US-4", vec![at("EE-1", Some(Some(50)))]),
@@ -841,6 +841,8 @@ mod tests {
         assert_eq!((via("c-ee-1"), via("c-fr-3")), (None, None), "reached directly; no node relays FR-3");
         assert_eq!(ids(Protocol::Hmc), ["c-ee-1", "c-de-2", "c-lv-1", "c-us-4", "c-fi-5"]);
         assert_eq!((latency("c-de-2"), ping("c-de-2")), (Some(40), Some(30)));
+        assert_eq!((server("c-de-2").reach(server("c-ee-1"), Protocol::Tls), server("c-de-2").reach(server("c-ee-1"), Protocol::Grpc)), (Some(Some(10)), Some(None)), "per inbound");
+        assert_eq!(server("c-us-4").reach(server("c-ee-1"), Protocol::Hmc), Some(Some(50)), "no HMC entries: any inbound of the exit");
         assert_eq!(best_in("US", Protocol::Hmc), "c-us-4");
         assert_eq!(fastest(Protocol::Hmc).id, "c-lv-1");
         set_pings([("c-lv-1", Some(500)), ("c-fi-5", Some(400))]);
