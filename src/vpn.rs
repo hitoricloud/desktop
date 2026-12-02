@@ -203,8 +203,11 @@ pub struct Vpn {
     ticker: Option<Task<()>>,
     reload: Option<Task<()>>,
     pinger: Option<Task<()>>,
-    /// Cascade entry the last latency test went through.
+    /// Cascade entry the last latency test went through, and the transport it measured first.
     pinged_via: Option<&'static str>,
+    pinged_protocol: Protocol,
+    /// Transport, automatic cascades and server list generation the cascades were last planned for.
+    planned: Option<(Protocol, bool, u32)>,
     tester: Option<Task<()>>,
     /// Output of the cores started this session, kept after one stops or fails for the log sheet.
     log: xray::Log,
@@ -303,6 +306,8 @@ impl Vpn {
             reload: None,
             pinger: None,
             pinged_via: None,
+            pinged_protocol: Protocol::Tls,
+            planned: None,
             log: xray::Log::default(),
             tester: None,
             login,
@@ -884,8 +889,21 @@ impl Vpn {
         cx.notify();
     }
 
-    /// Servers without the chosen transport are hidden, so the exit and first hop move off them.
+    /// Servers the chosen transport does not reach directly go through another one (unless a first hop is chosen by
+    /// hand); planned again when the transport, that choice or the servers and their latencies change.
+    fn replan(&mut self) {
+        let key = (self.s.protocol, self.s.entry_id.is_none(), self.s.servers_gen);
+        if self.planned != Some(key) {
+            data::plan_cascades(key.0, key.1);
+            self.planned = Some(key);
+        }
+    }
+
+    /// Servers without the chosen transport, and not reached through another, are hidden, so the exit and first hop
+    /// move off them.
     pub fn keep_shown(&mut self) {
+        self.planned = None;
+        self.replan();
         let p = self.s.protocol;
         if !data::offered(p).iter().any(|s| s.id == self.s.server_id) {
             self.s.server_id = data::fastest(p).id;
@@ -901,6 +919,7 @@ impl Vpn {
         Plan {
             exit: data::server(self.s.server_id),
             entry: self.s.entry_id.map(data::server),
+            cascades: if self.s.entry_id.is_none() { data::cascades() } else { Default::default() },
             protocol: self.s.protocol,
             default_route: self.s.default_route,
             tun: self.s.uses_tun(),
@@ -1149,6 +1168,7 @@ impl Vpn {
 
     /// Every model change: persist settings, and bring a running core in line with new rules.
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.replan();
         let settings = self.s.settings();
         if settings != self.saved {
             if settings.kill_switch != self.saved.kill_switch
@@ -1260,6 +1280,7 @@ impl Vpn {
         };
         let rx = xray::ping_all(servers.clone(), self.s.protocol, entry, via);
         self.pinged_via = entry.map(|e| e.id);
+        self.pinged_protocol = self.s.protocol;
         self.s.testing = true;
         self.s.pending = servers.iter().map(|s| s.id).collect();
         self.tester = Some(cx.spawn(async move |this, cx| {
@@ -1275,12 +1296,17 @@ impl Vpn {
 
     fn pinged(&mut self, got: xray::Pinged, via: Option<u16>, cx: &mut Context<Self>) {
         match got {
-            Ok((id, ms)) => {
+            Ok((id, ms, first)) => {
                 self.s.pending.retain(|p| *p != id);
                 // A failure only counts if the core it went through is still the one running.
                 let gone = via.is_some() && self.core.as_ref().map(|c| c.ports.ping) != via;
                 if ms.is_some() || !gone {
                     data::set_pings([(id, ms)]);
+                    // Measured straight to the server: whether its transport itself gets through.
+                    let p = self.pinged_protocol;
+                    if self.pinged_via.is_none() && data::server(id).has(p) {
+                        data::set_direct([(id, p, first)]);
+                    }
                 }
             }
             Err(e) => self.s.error = Some(e),
@@ -1297,6 +1323,8 @@ impl Vpn {
             self.s.tested_at = Some(Instant::now());
         }
         self.s.pending.clear();
+        self.s.servers_gen += 1;
+        self.replan();
         if self.s.conn == Conn::Off && self.s.recents.is_empty() && self.s.entry_id.is_none() {
             self.s.server_id = data::fastest(self.s.protocol).id;
         }

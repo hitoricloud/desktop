@@ -221,6 +221,7 @@ pub fn parse(body: &[u8]) -> Result<Subscription, String> {
     let mut tunnel_rules = vec![];
     let mut base_rules = None;
     let mut dns = None;
+    let mut measured: std::collections::HashMap<&'static str, Vec<data::Entry>> = Default::default();
     for c in configs {
         let remarks = c["remarks"].as_str().unwrap_or_default();
         // The core refuses a ruleTag twice, and the tunnel and base rules (copied per app) may carry the same ones.
@@ -245,26 +246,16 @@ pub fn parse(body: &[u8]) -> Result<Subscription, String> {
             continue;
         };
         let Some(outbound) = c["outbounds"].as_array().and_then(|o| o.iter().find(|o| o["tag"] == "proxy")) else { continue };
-        let Some(proto) = protocol(outbound) else { continue };
-        base_rules.get_or_insert_with(|| {
-            let mut rules = rules;
-            rules.iter_mut().for_each(|r| {
-                to_proxy(r);
-            });
-            rules
-        });
-        dns.get_or_insert(c["dns"].clone());
         let name = rest.split(" - ").next().unwrap_or(rest).trim();
         let number = name.rsplit_once('#').and_then(|(_, n)| n.trim().parse::<u32>().ok());
         let id = data::intern(&match number {
             Some(n) => format!("{}-{n}", code.to_lowercase()),
             None => code.to_lowercase(),
         });
-        let mut outbound = outbound.clone();
-        outbound.as_object_mut().map(|o| o.remove("tag"));
         // Hitori backend: the exit's node and the nodes that carry it as a cascade entry.
         let hitori = &c["meta"]["hitori"];
         let node = hitori["node"].as_str().map(data::intern).unwrap_or("");
+        let proto = protocol(outbound);
         let entries: Vec<data::Entry> = hitori["entries"]
             .as_array()
             .map(|a| {
@@ -276,11 +267,30 @@ pub fn parse(body: &[u8]) -> Result<Subscription, String> {
                             address: e["address"].as_str()?.to_owned(),
                             port: u16::try_from(e["port"].as_u64()?).ok()?,
                             sni: e["sni"].as_str()?.to_owned(),
+                            rtt: match &e["rtt"] {
+                                Value::Null if e.get("rtt").is_some() => Some(None),
+                                v => v.as_u64().map(|ms| Some(ms.min(u32::MAX as u64) as u32)),
+                            },
                         })
                     })
                     .collect()
             })
             .unwrap_or_default();
+        // A transport the app does not speak (XHTTP) still tells which nodes reach this exit.
+        let Some(proto) = proto else {
+            measured.entry(id).or_default().extend(entries);
+            continue;
+        };
+        base_rules.get_or_insert_with(|| {
+            let mut rules = rules;
+            rules.iter_mut().for_each(|r| {
+                to_proxy(r);
+            });
+            rules
+        });
+        dns.get_or_insert(c["dns"].clone());
+        let mut outbound = outbound.clone();
+        outbound.as_object_mut().map(|o| o.remove("tag"));
         if let Some(s) = servers.iter_mut().find(|s| s.id == id) {
             if s.variants.iter().all(|(p, _)| *p != proto) {
                 s.variants.push((proto, outbound));
@@ -300,6 +310,7 @@ pub fn parse(body: &[u8]) -> Result<Subscription, String> {
         return Err(t!("sub.error.no_servers").into());
     }
     for s in &mut servers {
+        s.entries.extend(measured.remove(s.id).unwrap_or_default());
         s.variants.sort_by_key(|(p, _)| Protocol::ALL.iter().position(|q| q == p));
     }
     Ok(Subscription { servers, tunnel_rules, base_rules: base_rules.unwrap_or_default(), dns: dns.unwrap_or_else(|| json!({"servers": ["1.1.1.1", "1.0.0.1"]})) })
@@ -338,6 +349,22 @@ mod tests {
         assert_eq!(relayed["streamSettings"]["realitySettings"]["serverName"], "spare.example");
         assert_eq!(relayed["streamSettings"]["realitySettings"]["publicKey"], "k");
         assert!(fr.relayed(lv, Protocol::Tls).is_none(), "LV-1 is not an entry for FR-10");
+    }
+
+    /// What the nodes measured comes with every config, also ones over a transport the app does not use.
+    #[test]
+    fn measurements_from_every_transport() {
+        let xhttp = json!({"tag": "proxy", "protocol": "vless", "streamSettings": {"network": "xhttp", "security": "reality"}});
+        let hmc = json!({"tag": "proxy", "protocol": "vless", "streamSettings": {"network": "tcp", "security": "reality", "finalmask": {"tcp": [{"type": "hmc"}]}}});
+        let mut a = host("🇫🇷 Франция #10", xhttp);
+        a["meta"] = json!({"hitori": {"node": "FR-10", "entries": [{"node": "UA-1", "address": "u", "port": 443, "sni": "x", "rtt": 30}, {"node": "EE-3", "address": "e", "port": 443, "sni": "x", "rtt": null}, {"node": "LV-1", "address": "l", "port": 443, "sni": "x"}]}});
+        let mut b = host("🇫🇷 Франция #10 - HMC", hmc);
+        b["meta"] = json!({"hitori": {"node": "FR-10", "entries": [{"node": "RU-1", "address": "r", "port": 25566, "sni": "", "rtt": 12}]}});
+        let sub = parse(&serde_json::to_vec(&json!([a, b])).unwrap()).unwrap();
+        let fr = &sub.servers[0];
+        assert_eq!(fr.variants.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [Protocol::Hmc], "XHTTP is not a variant");
+        let got: Vec<_> = fr.entries.iter().map(|e| (e.protocol, e.node, e.rtt)).collect();
+        assert_eq!(got, [(Some(Protocol::Hmc), "RU-1", Some(Some(12))), (None, "UA-1", Some(Some(30))), (None, "EE-3", Some(None)), (None, "LV-1", None)]);
     }
 
     #[test]

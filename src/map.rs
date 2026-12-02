@@ -809,7 +809,8 @@ impl Hitori {
     /// Flag, city and latency of the picked server, with Connect (or Switch, while connected) and close.
     fn pick_card(&self, s: &'static Server, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let id = s.id;
-        let ping = match data::ping(id) {
+        let ping = match data::latency(id) {
+            Some(ms) if data::cascade(id).is_some() => Some(t!("views.servers.approx", ms = ms)),
             Some(ms) => Some(format!("{ms} ms")),
             None if data::timed_out(id) => Some(t!("views.servers.offline").to_owned()),
             None => None,

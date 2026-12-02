@@ -1159,6 +1159,19 @@ impl Hitori {
                     )
                     .into_any_element()
             }
+            None if data::cascade(exit.id).is_some() => {
+                let c = data::cascade(exit.id).unwrap();
+                let warn = color(AMBER);
+                self.field("auto-entry", &t)
+                    .h(px(40.))
+                    .sm()
+                    .rest(warn.opacity(0.07))
+                    .tooltip(tip(t!("views.servers.cascade", protocol = self.s.protocol.label(), via = format!("{} {}", c.via.country, c.via.tag())), &t))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(Mode::Entry, window, cx)))
+                    .child(icon("triangle-alert", 16., warn))
+                    .child(div().flex_1().min_w_0().truncate().text_color(warn).child(t!("views.field.auto_entry", via = format!("{} · {}", c.via.country, c.via.tag()))))
+                    .into_any_element()
+            }
             None => {
                 let (muted, fg) = (t.muted_fg, t.foreground);
                 self.field("add-entry", &t)
@@ -1196,7 +1209,7 @@ impl Hitori {
         let t = self.theme(cx);
         let on = self.s.conn == Conn::On;
         let st = &self.s.stats;
-        let latency = if on { st.latency } else { data::ping(self.s.server_id) };
+        let latency = if on { st.latency } else { data::latency(self.s.server_id) };
         let cell = |id: &'static str, name: &str, value: String, unit: &str, hint: &str| {
             div()
                 .id(id)
@@ -1401,24 +1414,47 @@ impl Hitori {
         col.tooltip(tip(t!("views.servers.load", pct = pct), t)).child(meter(pct as f32 / 100., 16., 2., load_tone(pct), t.muted_fg.opacity(0.25))).into_any_element()
     }
 
-    /// Row background: blue for the live exit, grey for the chosen one.
-    fn row_fx(&self, id: SharedString, current: bool, t: &Theme) -> Fx {
+    /// Row background: blue for the live exit, grey for the chosen one, a little yellow for one reached through a
+    /// cascade.
+    fn row_fx(&self, id: SharedString, current: bool, cascade: bool, t: &Theme) -> Fx {
         let live = current && self.s.conn == Conn::On;
-        let (rest, hover) = if live { (t.primary.opacity(0.1), t.primary.opacity(0.15)) } else { (if current { t.accent } else { gpui::transparent_black() }, t.accent) };
+        let warn = color(AMBER);
+        let (rest, hover) = match (live, current, cascade) {
+            (true, ..) => (t.primary.opacity(0.1), t.primary.opacity(0.15)),
+            (false, true, _) => (t.accent, t.accent),
+            (false, false, true) => (warn.opacity(0.07), warn.opacity(0.14)),
+            (false, false, false) => (gpui::transparent_black(), t.accent),
+        };
         fx(id, rest, Some(hover)).flex_none().flex().items_center().gap(px(12.)).px(px(8.)).rounded(px(MD)).cursor_pointer()
     }
 
-    /// The last test's latency to a server, or a spinner while it is measured or being connected to.
+    /// The last test's latency to a server (estimated through its cascade, "≈"), or a spinner while it is measured or
+    /// being connected to.
     fn latency_el(&self, id: &'static str, connecting: bool, spin: String, t: &Theme) -> AnyElement {
         if connecting || self.s.pending.contains(&id) {
             return spinner(SharedString::from(spin), 14., t.muted_fg).into_any_element();
         }
-        let text = match data::ping(id) {
+        let approx = data::cascade(id).is_some();
+        let text = match data::latency(id) {
+            Some(ms) if approx => t!("views.servers.approx", ms = ms),
             Some(ms) => format!("{ms} ms"),
             None if data::timed_out(id) => t!("views.servers.offline").into(),
             None => "—".into(),
         };
         div().flex_none().whitespace_nowrap().xs().text_color(t.muted_fg).child(text).into_any_element()
+    }
+
+    /// Why a server is yellow: the warning sign, and on hover the server its connection goes through.
+    fn cascade_el(&self, id: &str, c: data::Cascade, t: &Theme) -> AnyElement {
+        let text = t!("views.servers.cascade", protocol = self.s.protocol.label(), via = format!("{} {}", c.via.country, c.via.tag()));
+        div()
+            .id(SharedString::from(format!("cascade-{id}")))
+            .flex_none()
+            .flex()
+            .items_center()
+            .tooltip(tip(text, t))
+            .child(icon("triangle-alert", 14., color(AMBER)))
+            .into_any_element()
     }
 
     /// One server under its country: load on the left, its id, and the last test's latency on the right (a spinner
@@ -1429,10 +1465,17 @@ impl Hitori {
         let current = id == self.s.server_id;
         let live = current && self.s.conn == Conn::On;
         let latency = self.latency_el(id, current && self.s.conn == Conn::Connecting, format!("srv-spin-{id}"), &t);
-        self.row_fx(SharedString::from(format!("srv-{id}")), current, &t)
+        let cascade = data::cascade(id);
+        let fg = match (live, cascade) {
+            (true, _) => t.primary,
+            (false, Some(_)) => color(AMBER),
+            (false, None) => t.foreground,
+        };
+        self.row_fx(SharedString::from(format!("srv-{id}")), current, cascade.is_some(), &t)
             .h(px(40.))
             .child(self.load_el(id, &t))
-            .child(div().flex_1().min_w_0().truncate().sm().text_color(if live { t.primary } else { t.foreground }).child(s.tag()))
+            .child(div().flex_1().min_w_0().truncate().sm().text_color(fg).child(s.tag()))
+            .when_some(cascade, |d, c| d.child(self.cascade_el(id, c, &t)))
             .when(self.s.entry_id == Some(id), |d| d.child(div().xs().text_color(t.muted_fg).child(t!("views.via"))))
             .when(live, |d| d.child(div().size(px(6.)).rounded_full().bg(t.primary)))
             .child(latency)
@@ -1449,7 +1492,14 @@ impl Hitori {
         let live = current.is_some() && self.s.conn == Conn::On;
         let shown = current.map_or_else(|| data::best_in(code, self.s.protocol), |s| s.id);
         let latency = self.latency_el(shown, current.is_some() && self.s.conn == Conn::Connecting, format!("country-spin-{code}"), &t);
-        self.row_fx(SharedString::from(format!("country-{code}")), current.is_some(), &t)
+        // The country's best server is reached through a cascade only when no other one is reached directly.
+        let cascade = data::cascade(shown);
+        let fg = match (live, cascade) {
+            (true, _) => t.primary,
+            (false, Some(_)) => color(AMBER),
+            (false, None) => t.foreground,
+        };
+        self.row_fx(SharedString::from(format!("country-{code}")), current.is_some(), cascade.is_some(), &t)
             .h(px(48.))
             .child(flag(code, true, window))
             .child(
@@ -1458,9 +1508,10 @@ impl Hitori {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().text_px(14., 20.).medium().text_color(if live { t.primary } else { t.foreground }).child(list[0].country))
+                    .child(div().truncate().text_px(14., 20.).medium().text_color(fg).child(list[0].country))
                     .children(current.map(|s| div().truncate().xs().text_color(t.muted_fg).child(s.tag()))),
             )
+            .when_some(cascade, |d, c| d.child(self.cascade_el(shown, c, &t)))
             .when(live, |d| d.child(div().size(px(6.)).rounded_full().bg(t.primary)))
             .child(latency)
             .child(
