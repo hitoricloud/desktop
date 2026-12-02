@@ -1347,7 +1347,7 @@ mod tests {
     fn planned_cascade_keeps_the_transport() {
         let mut p = plan();
         let ee: &'static Server = Box::leak(Box::new(Server { node: "EE-1", ..node("ee-1", &[Protocol::Hmc, Protocol::Tls]).clone() }));
-        let entry = |proto| crate::data::Entry { protocol: Some(proto), node: "EE-1", address: "ee".into(), port: 443, sni: "via.example".into(), rtt: Some(Some(9)) };
+        let entry = |proto| crate::data::Entry { protocol: Some(proto), node: "EE-1", address: "ee".into(), port: 443, sni: "via.example".into(), target: String::new(), rtt: Some(Some(9)) };
         let de: &'static Server = Box::leak(Box::new(Server { node: "DE-2", entries: vec![entry(Protocol::Tls)], ..node("de-2", &[Protocol::Tls]).clone() }));
         let us: &'static Server = Box::leak(Box::new(Server { node: "US-4", entries: vec![entry(Protocol::Hmc)], ..node("us-4", &[Protocol::Hmc]).clone() }));
         (p.exit, p.protocol, p.servers) = (de, Protocol::Hmc, vec![ee, de, us]);
@@ -1375,7 +1375,7 @@ mod tests {
         fr.variants[0].1 = json!({"protocol": "vless", "settings": {"vnext": [{"address": "fr", "port": 443}]},
             "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "fr.example"}}});
         let plain: &'static Server = Box::leak(Box::new(fr.clone()));
-        fr.entries = vec![crate::data::Entry { protocol: Some(Protocol::Tls), node: "EE-3", address: "ee".into(), port: 443, sni: "fr-via.example".into(), rtt: None }];
+        fr.entries = vec![crate::data::Entry { protocol: Some(Protocol::Tls), node: "EE-3", address: "ee".into(), port: 443, sni: "fr-via.example".into(), target: String::new(), rtt: None }];
         let fr: &'static Server = Box::leak(Box::new(fr));
         let ee: &'static Server = Box::leak(Box::new(Server { node: "EE-3", ..p.servers[1].clone() }));
         (p.exit, p.entry, p.servers) = (fr, Some(ee), vec![fr, ee]);

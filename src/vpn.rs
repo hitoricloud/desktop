@@ -208,6 +208,8 @@ pub struct Vpn {
     pinged_protocol: Protocol,
     /// Transport, automatic cascades and server list generation the cascades were last planned for.
     planned: Option<(Protocol, bool, u32)>,
+    /// The automatic cascade the running tunnel goes through; it stays shown until the next connect.
+    running_via: Option<&'static data::Server>,
     tester: Option<Task<()>>,
     /// Output of the cores started this session, kept after one stops or fails for the log sheet.
     log: xray::Log,
@@ -308,6 +310,7 @@ impl Vpn {
             pinged_via: None,
             pinged_protocol: Protocol::Tls,
             planned: None,
+            running_via: None,
             log: xray::Log::default(),
             tester: None,
             login,
@@ -800,6 +803,13 @@ impl Vpn {
                 self.s.account = Some(Account { name: old.name, title: old.title, support: old.support, ..a });
                 cx.notify();
             }
+            // Cascade estimates change; the subscription stays.
+            live::Event::Peers(p) => {
+                if data::set_peers(Some(p)) {
+                    self.s.servers_gen += 1;
+                    cx.notify();
+                }
+            }
             live::Event::SignedOut => {
                 self.sign_out(cx);
                 self.s.error = Some(auth::Error::Unauthorized.to_string());
@@ -864,6 +874,7 @@ impl Vpn {
         self.disconnect(cx);
         self.live = None;
         self.revs = live::Revs::default();
+        data::set_peers(None);
         if let Some(session) = self.auth.take() {
             cx.background_executor().spawn(async move { auth::revoke(&session) }).detach();
         }
@@ -896,6 +907,9 @@ impl Vpn {
         if self.planned != Some(key) {
             data::plan_cascades(key.0, key.1);
             self.planned = Some(key);
+        }
+        if let Some(via) = self.running_via.filter(|_| self.s.conn != Conn::Off && self.s.entry_id.is_none()) {
+            data::pin_cascade(self.s.server_id, via, self.s.protocol);
         }
     }
 
@@ -968,6 +982,7 @@ impl Vpn {
         self.ticker = None;
         self.reload = None;
         let plan = self.plan();
+        self.running_via = if plan.entry.is_none() { plan.cascade_entry() } else { None };
         let routing = self.s.routing();
         let previous = self.core.take();
         let log = self.log.clone();
@@ -1132,6 +1147,7 @@ impl Vpn {
         self.ticker = None;
         self.reload = None;
         self.failures = 0;
+        self.running_via = None;
         let stopped = self.core.take().map(|core| cx.background_executor().spawn(async move { core.stop() }));
         // Off the tunnel now: has the network changed meanwhile? (Once the core is down, so the lookup is direct.)
         self.teardowns.push(cx.spawn(async move |this, cx| {

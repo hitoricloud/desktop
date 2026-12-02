@@ -204,6 +204,14 @@ fn protocol(outbound: &Value) -> Option<Protocol> {
     }
 }
 
+/// `host:port` an outbound dials (IPv6 in brackets), as the backend names relay targets.
+fn dial_target(outbound: &Value) -> Option<String> {
+    let s = &outbound["settings"];
+    let server = if s["vnext"].is_array() { &s["vnext"][0] } else if s["servers"].is_array() { &s["servers"][0] } else { s };
+    let (host, port) = (server["address"].as_str()?, server["port"].as_u64()?);
+    Some(if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") })
+}
+
 /// A rule for one of the provider's balancers goes to `proxy` instead: the app's config has no balancers.
 fn to_proxy(rule: &mut Value) -> bool {
     let Some(obj) = rule.as_object_mut() else { return false };
@@ -256,6 +264,7 @@ pub fn parse(body: &[u8]) -> Result<Subscription, String> {
         let hitori = &c["meta"]["hitori"];
         let node = hitori["node"].as_str().map(data::intern).unwrap_or("");
         let proto = protocol(outbound);
+        let target = dial_target(outbound).unwrap_or_default();
         let entries: Vec<data::Entry> = hitori["entries"]
             .as_array()
             .map(|a| {
@@ -267,6 +276,7 @@ pub fn parse(body: &[u8]) -> Result<Subscription, String> {
                             address: e["address"].as_str()?.to_owned(),
                             port: u16::try_from(e["port"].as_u64()?).ok()?,
                             sni: e["sni"].as_str()?.to_owned(),
+                            target: target.clone(),
                             rtt: match &e["rtt"] {
                                 Value::Null if e.get("rtt").is_some() => Some(None),
                                 v => v.as_u64().map(|ms| Some(ms.min(u32::MAX as u64) as u32)),
@@ -365,6 +375,8 @@ mod tests {
         assert_eq!(fr.variants.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [Protocol::Hmc], "XHTTP is not a variant");
         let got: Vec<_> = fr.entries.iter().map(|e| (e.protocol, e.node, e.rtt)).collect();
         assert_eq!(got, [(Some(Protocol::Hmc), "RU-1", Some(Some(12))), (None, "UA-1", Some(Some(30))), (None, "EE-3", Some(None)), (None, "LV-1", None)]);
+        assert_eq!(dial_target(&json!({"settings": {"vnext": [{"address": "185.253.54.133", "port": 443}]}})).as_deref(), Some("185.253.54.133:443"));
+        assert_eq!(dial_target(&json!({"settings": {"address": "2001:db8::1", "port": 8443}})).as_deref(), Some("[2001:db8::1]:8443"));
     }
 
     #[test]
