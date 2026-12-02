@@ -371,7 +371,7 @@ impl Hitori {
             Look::Country { s, chosen } => {
                 let live = chosen.is_none() && self.s.server_id == s.id && self.s.conn != Conn::Off;
                 let entry = chosen.is_none() && self.s.entry_id == Some(s.id);
-                let ping = || div().xs().text_color(t.muted_fg).child(data::ping(s.id).map_or("—".to_owned(), |ms| t!("palette.ping", ms = ms))).into_any_element();
+                let ping = || div().xs().text_color(t.muted_fg).child(data::latency(s.id).map_or("—".to_owned(), |ms| t!("palette.ping", ms = ms))).into_any_element();
                 let mut v = vec![
                     flag(s.code, true, window).into_any_element(),
                     div()

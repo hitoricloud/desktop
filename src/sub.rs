@@ -276,6 +276,10 @@ pub fn parse(body: &[u8]) -> Result<Subscription, String> {
                             address: e["address"].as_str()?.to_owned(),
                             port: u16::try_from(e["port"].as_u64()?).ok()?,
                             sni: e["sni"].as_str()?.to_owned(),
+                            rtt: match &e["rtt"] {
+                                Value::Null if e.get("rtt").is_some() => Some(None),
+                                v => v.as_u64().map(|ms| Some(ms.min(u32::MAX as u64) as u32)),
+                            },
                         })
                     })
                     .collect()

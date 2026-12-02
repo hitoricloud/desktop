@@ -193,7 +193,10 @@ pub fn xray_path() -> Option<PathBuf> {
 #[derive(Clone)]
 pub struct Plan {
     pub exit: &'static Server,
+    /// First hop chosen by hand.
     pub entry: Option<&'static Server>,
+    /// Exits the chosen transport does not reach directly → the server they are reached through.
+    pub cascades: HashMap<&'static str, &'static Server>,
     pub protocol: Protocol,
     pub default_route: RuleMode,
     /// Every app through a TUN run by the privileged helper.
@@ -213,8 +216,13 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The first hop, unless it is the exit itself.
+    /// The first hop, unless it is the exit itself: the chosen one, else the exit's planned cascade.
     pub fn cascade_entry(&self) -> Option<&'static Server> {
+        self.entry.or_else(|| self.cascades.get(self.exit.id).copied()).filter(|e| e.id != self.exit.id)
+    }
+
+    /// The first hop chosen by hand; latency tests go through it, not through planned cascades.
+    pub fn chosen_entry(&self) -> Option<&'static Server> {
         self.entry.filter(|e| e.id != self.exit.id)
     }
 }
@@ -316,7 +324,7 @@ pub fn config(plan: &Plan, ports: Ports) -> Result<Value, String> {
         None => tagged(exit.variant(plan.protocol).ok_or(t!("xray.error.no_transport"))?.1.clone(), "proxy"),
     };
     out.list.insert(0, main);
-    let routed = ping_routes(&mut out, &plan.servers, entry);
+    let routed = ping_routes(&mut out, &plan.servers, plan.chosen_entry());
     let (ping_in, ping_rules) = ping_in(&routed, ports.ping);
 
     let mut rules = vec![];
@@ -355,6 +363,8 @@ pub fn config(plan: &Plan, ports: Ports) -> Result<Value, String> {
         let via = match (r.via, r.exit) {
             (Some(v), _) => Some(find(v)?),
             (None, None) => entry,
+            // An exit of its own goes through its planned cascade, when it follows the main transport.
+            (None, Some(_)) if r.protocol.is_none_or(|p| p == plan.protocol) => plan.cascades.get(exit.id).copied(),
             (None, Some(_)) => None,
         };
         out.route(exit, via, r.protocol.unwrap_or(plan.protocol))
@@ -648,7 +658,7 @@ impl Core {
         let assets = crate::geo::ensure(&config);
         if plan.tun {
             let helper = crate::helper::Link::open(&xray, &path, &config, plan.kill_switch, &assets, &log)?;
-            return Ok(Core { child: None, helper: Some(helper), ports, tun: true, entry: plan.cascade_entry(), proxy: plan.proxy.clone(), system_proxy: None, log, path });
+            return Ok(Core { child: None, helper: Some(helper), ports, tun: true, entry: plan.chosen_entry(), proxy: plan.proxy.clone(), system_proxy: None, log, path });
         }
         write_config(&path, &config)?;
         let mut cmd = Command::new(&xray);
@@ -657,7 +667,7 @@ impl Core {
         // The core logs to stdout; stderr carries Go panics.
         log.follow(child.stdout.take().unwrap());
         log.follow(child.stderr.take().unwrap());
-        let mut core = Core { child: Some(child), helper: None, ports, tun: false, entry: plan.cascade_entry(), proxy: plan.proxy.clone(), system_proxy: None, log, path };
+        let mut core = Core { child: Some(child), helper: None, ports, tun: false, entry: plan.chosen_entry(), proxy: plan.proxy.clone(), system_proxy: None, log, path };
         core.wait_serving(Duration::from_secs(10))?;
         if plan.system_proxy {
             let p = &plan.proxy;
@@ -691,7 +701,7 @@ impl Core {
             // The helper has the directory since it started; the files may only be needed now.
             crate::geo::ensure(&config);
             helper.reload(&self.path, &config)?;
-            self.entry = plan.cascade_entry();
+            self.entry = plan.chosen_entry();
             return Ok(());
         }
         self.stop_child();
@@ -820,8 +830,8 @@ fn ping_server(port: u16, id: &'static str, target: &'static str) -> Option<u32>
 }
 
 /// Every transport of a server at once: the first one's round trip when it answers, else the fastest other's, so a
-/// server is not offline just because the chosen transport is blocked to it.
-fn ping_any(port: u16, users: &[&'static str], target: &'static str) -> Option<u32> {
+/// server is not offline just because the chosen transport is blocked to it. Also whether the first one answered.
+fn ping_any(port: u16, users: &[&'static str], target: &'static str) -> (Option<u32>, bool) {
     let (tx, rx) = std::sync::mpsc::channel();
     for (i, user) in users.iter().copied().enumerate() {
         let tx = tx.clone();
@@ -831,15 +841,16 @@ fn ping_any(port: u16, users: &[&'static str], target: &'static str) -> Option<u
     let mut others = vec![];
     for (i, ms) in rx {
         match (i, ms) {
-            (0, Some(_)) => return ms,
+            (0, Some(_)) => return (ms, true),
             (_, Some(ms)) => others.push(ms),
             _ => {}
         }
     }
-    others.into_iter().min()
+    (others.into_iter().min(), false)
 }
 
-pub type Pinged = Result<(&'static str, Option<u32>), String>;
+/// A server's round trip, and whether the transport a connection would use first answered.
+pub type Pinged = Result<(&'static str, Option<u32>, bool), String>;
 
 /// Latency test of every server at once, each result sent as it comes. Through the running core's `ping-in` when
 /// there is one (the tunnel keeps working; its sockets already bypass the TUN), else through a throwaway core. `via`
@@ -864,7 +875,10 @@ fn ping(servers: Vec<&'static Server>, protocol: Protocol, via: Option<&'static 
         std::thread::scope(|scope| {
             for s in &servers {
                 let tx = tx.clone();
-                scope.spawn(move || tx.send_blocking(Ok((s.id, ping_any(port, &ping_users(s, protocol, via), target)))));
+                scope.spawn(move || {
+                    let (ms, first) = ping_any(port, &ping_users(s, protocol, via), target);
+                    tx.send_blocking(Ok((s.id, ms, first)))
+                });
             }
         });
         if let Some((mut child, path)) = own {
@@ -933,6 +947,7 @@ mod tests {
         Plan {
             exit: a,
             entry: None,
+            cascades: HashMap::new(),
             protocol: Protocol::Tls,
             default_route: RuleMode::Auto,
             tun: false,
@@ -952,7 +967,7 @@ mod tests {
     /// Every result of a latency test, in arrival order.
     fn probe(servers: &[&'static Server], protocol: Protocol) -> Result<Vec<(&'static str, Option<u32>)>, String> {
         let rx = ping_all(servers.to_vec(), protocol, None, None);
-        std::iter::from_fn(|| rx.recv_blocking().ok()).collect()
+        std::iter::from_fn(|| rx.recv_blocking().ok()).map(|r| r.map(|(id, ms, _)| (id, ms))).collect()
     }
 
     fn position(c: &Value, key: &str, value: &str) -> Option<usize> {
@@ -1077,7 +1092,7 @@ mod tests {
     }
 
     fn results(rx: async_channel::Receiver<Pinged>) -> HashMap<&'static str, Option<u32>> {
-        std::iter::from_fn(|| rx.recv_blocking().ok()).map(Result::unwrap).collect()
+        std::iter::from_fn(|| rx.recv_blocking().ok()).map(|r| r.map(|(id, ms, _)| (id, ms)).unwrap()).collect()
     }
 
     /// Real handshakes with a local server: disconnected through a throwaway core, connected through the running one.
@@ -1326,6 +1341,32 @@ mod tests {
         assert!(rule_for(&c, "process", "steam").is_none(), "follows the Auto default without rules");
     }
 
+    /// A planned cascade keeps the chosen transport to the first hop: an exit without it is chained behind the hop
+    /// (even where the hop's node relays it), one with it is relayed in one tunnel. Latency tests stay direct.
+    #[test]
+    fn planned_cascade_keeps_the_transport() {
+        let mut p = plan();
+        let ee: &'static Server = Box::leak(Box::new(Server { node: "EE-1", ..node("ee-1", &[Protocol::Hmc, Protocol::Tls]).clone() }));
+        let entry = |proto| crate::data::Entry { protocol: proto, node: "EE-1", address: "ee".into(), port: 443, sni: "via.example".into(), rtt: Some(Some(9)) };
+        let de: &'static Server = Box::leak(Box::new(Server { node: "DE-2", entries: vec![entry(Protocol::Tls)], ..node("de-2", &[Protocol::Tls]).clone() }));
+        let us: &'static Server = Box::leak(Box::new(Server { node: "US-4", entries: vec![entry(Protocol::Hmc)], ..node("us-4", &[Protocol::Hmc]).clone() }));
+        (p.exit, p.protocol, p.servers) = (de, Protocol::Hmc, vec![ee, de, us]);
+        p.cascades = HashMap::from([("de-2", ee), ("us-4", ee)]);
+        p.sites = vec![("video.example", AppRule { exit: Some("us-4"), ..AppRule::mode(RuleMode::Vpn) })];
+        assert_eq!(p.cascade_entry().map(|e| e.id), Some("ee-1"));
+        assert!(p.chosen_entry().is_none());
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let outs = c["outbounds"].as_array().unwrap();
+        let tag = |t: &str| outs.iter().find(|o| o["tag"] == t).cloned();
+        assert_eq!(tag("proxy").unwrap()["streamSettings"]["sockopt"]["dialerProxy"], "entry", "TLS-only exit behind an HMC hop");
+        assert_eq!(tag("entry").unwrap()["streamSettings"]["finalmask"]["tcp"][0]["type"], "hmc");
+        let site = rule_for(&c, "domain", "domain:video.example").unwrap()["outboundTag"].as_str().unwrap().to_owned();
+        assert_eq!(site, "c-ee-1-us-4");
+        let relayed = tag(&site).unwrap();
+        assert_eq!((relayed["settings"]["address"].as_str(), relayed["streamSettings"]["sockopt"]["dialerProxy"].as_str()), (Some("ee"), None), "HMC exit relayed in one HMC tunnel");
+        assert_eq!(rule_for(&c, "user", "de-2-Tls").unwrap()["outboundTag"], "p-de-2-Tls", "measured directly, not through the cascade");
+    }
+
     /// When the backend lists the entry node for the exit, the cascade is one tunnel dialled at the entry.
     #[test]
     fn server_side_cascade_is_one_hop() {
@@ -1334,7 +1375,7 @@ mod tests {
         fr.variants[0].1 = json!({"protocol": "vless", "settings": {"vnext": [{"address": "fr", "port": 443}]},
             "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "fr.example"}}});
         let plain: &'static Server = Box::leak(Box::new(fr.clone()));
-        fr.entries = vec![crate::data::Entry { protocol: Protocol::Tls, node: "EE-3", address: "ee".into(), port: 443, sni: "fr-via.example".into() }];
+        fr.entries = vec![crate::data::Entry { protocol: Protocol::Tls, node: "EE-3", address: "ee".into(), port: 443, sni: "fr-via.example".into(), rtt: None }];
         let fr: &'static Server = Box::leak(Box::new(fr));
         let ee: &'static Server = Box::leak(Box::new(Server { node: "EE-3", ..p.servers[1].clone() }));
         (p.exit, p.entry, p.servers) = (fr, Some(ee), vec![fr, ee]);
@@ -1433,6 +1474,7 @@ mod tests {
         let mut plan = Plan {
             exit: ee,
             entry: None,
+            cascades: HashMap::new(),
             protocol: Protocol::Tls,
             default_route: RuleMode::Vpn,
             tun: false,
@@ -1534,6 +1576,7 @@ mod tests {
         let plan = Plan {
             exit,
             entry: None,
+            cascades: HashMap::new(),
             protocol: Protocol::Tls,
             default_route: RuleMode::Vpn,
             tun: true,

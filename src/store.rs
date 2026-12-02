@@ -175,7 +175,7 @@ impl Default for Settings {
             server: None,
             entry: None,
             recents: vec![],
-            protocol: Proto::Tls,
+            protocol: Proto::Hmc,
             auto_connect: false,
             kill_switch: true,
             route: "auto".into(),
