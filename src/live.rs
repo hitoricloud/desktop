@@ -31,6 +31,8 @@ pub enum Msg {
     Hello,
     Servers(String),
     Subscription(Account),
+    /// What the backend's nodes measured to the exits: node name → exit address → ms, `None` when unreachable.
+    Peers(crate::data::Peers),
     Other,
 }
 
@@ -42,6 +44,16 @@ pub fn parse(text: &str) -> Option<Msg> {
         "servers" => Msg::Servers(v["rev"].as_str()?.to_owned()),
         // No status: nothing to show (no subscription, or the panel did not answer).
         "subscription" if v["status"].is_string() => Msg::Subscription(auth::account(&v, String::new())),
+        "peers" => Msg::Peers(
+            v["nodes"]
+                .as_object()?
+                .iter()
+                .map(|(node, targets)| {
+                    let targets = targets.as_object().map(|t| t.iter().map(|(k, ms)| (k.clone(), ms.as_u64().map(|ms| ms.min(u32::MAX as u64) as u32))).collect()).unwrap_or_default();
+                    (node.clone(), targets)
+                })
+                .collect(),
+        ),
         _ => Msg::Other,
     })
 }
@@ -127,6 +139,7 @@ pub enum Event {
     Servers(String),
     Subscription(Account),
     /// The session ended for good; the tokens are already gone.
+    Peers(crate::data::Peers),
     SignedOut,
 }
 
@@ -243,6 +256,7 @@ fn serve(ws: &mut Socket, kicks: &mpsc::Receiver<()>, events: &async_channel::Se
                     Message::Text(text) => match parse(&text) {
                         Some(Msg::Servers(rev)) => Event::Servers(rev),
                         Some(Msg::Subscription(a)) => Event::Subscription(a),
+                        Some(Msg::Peers(p)) => Event::Peers(p),
                         _ => continue,
                     },
                     Message::Close(frame) => {
@@ -331,6 +345,9 @@ mod tests {
         let Some(Msg::Subscription(a)) = parse(r#"{"type":"subscription","status":"EXPIRED","days_left":null}"#) else { panic!("expired") };
         assert_eq!((a.active, a.days_left, a.plan()), (false, None, "Expired".to_owned()));
         // Forward compatible: unknown types and fields, a subscription without status.
+        let Some(Msg::Peers(p)) = parse(r#"{"type":"peers","nodes":{"UA-1":{"203.0.113.2:443":30,"203.0.113.2:2443":null}}}"#) else { panic!("peers") };
+        assert_eq!((p["UA-1"]["203.0.113.2:443"], p["UA-1"]["203.0.113.2:2443"]), (Some(30), None));
+        assert!(parse(r#"{"type":"peers"}"#).is_none());
         assert!(matches!(parse(r#"{"type":"pong"}"#), Some(Msg::Other)));
         assert!(matches!(parse(r#"{"type":"news","x":[1]}"#), Some(Msg::Other)));
         assert!(matches!(parse(r#"{"type":"subscription","status":null}"#), Some(Msg::Other)));
@@ -546,7 +563,7 @@ mod tests {
         let hello = || Act::Send(json!({"type": "hello", "v": 1}));
         let sub = json!({"type": "subscription", "status": "ACTIVE", "expires_at": null, "days_left": 9, "traffic_used": 5, "traffic_limit": 100});
         let scripts = vec![
-            vec![hello(), servers("r1"), Act::Send(sub), Act::Send(json!({"type": "later", "x": 1})), servers("r1"), Act::Close(1012)],
+            vec![hello(), servers("r1"), Act::Send(sub), Act::Send(json!({"type": "later", "x": 1})), Act::Send(json!({"type": "peers", "nodes": {"UA-1": {"203.0.113.2:443": 30}}})), servers("r1"), Act::Close(1012)],
             vec![hello(), servers("r1"), servers("r2"), Act::Drop],
             vec![hello(), servers("r2"), Act::Expire, Act::Close(4001)],
             vec![hello(), servers("r3"), Act::Close(4002)],
@@ -557,6 +574,7 @@ mod tests {
         let mut revs = Revs::default();
         let mut refetched = vec![];
         let mut account = None;
+        let mut peers = vec![];
         while let Some(ev) = next(&rx) {
             match ev {
                 Event::Servers(rev) => {
@@ -567,6 +585,7 @@ mod tests {
                     }
                 }
                 Event::Subscription(a) => account = Some(a),
+                Event::Peers(p) => peers.push(p["UA-1"]["203.0.113.2:443"]),
                 Event::SignedOut => panic!("signed out"),
             }
         }
@@ -576,6 +595,7 @@ mod tests {
         let a = account.unwrap();
         assert_eq!((a.active, a.days_left, a.used, a.limit), (true, Some(9), 5, 100));
         assert_eq!(refetched, ["r1", "r2", "r3"]);
+        assert_eq!(peers, [Some(30)]);
         let s = st.lock().unwrap();
         // Reconnected after a 1012 close and after a dropped connection; after 4001 one refresh, then the new token.
         assert_eq!(s.upgrades, ["Bearer a1", "Bearer a1", "Bearer a1", "Bearer a2"]);

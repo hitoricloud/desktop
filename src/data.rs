@@ -67,6 +67,8 @@ pub struct Entry {
     pub address: String,
     pub port: u16,
     pub sni: String,
+    /// The exit's address (`host:port`) the config dials directly: what the entry node measures.
+    pub target: String,
     /// What the entry node measured to the exit: `Some(Some(ms))`, `Some(None)` when it could not reach it, `None`
     /// when not measured.
     pub rtt: Option<Option<u32>>,
@@ -126,7 +128,12 @@ impl Server {
         if via.node.is_empty() {
             return None;
         }
-        let measured = |only: bool| -> Vec<Option<u32>> { self.entries.iter().filter(|e| e.node == via.node && (!only || e.protocol == Some(p))).filter_map(|e| e.rtt).collect() };
+        let live = LIVE_PEERS.read().unwrap();
+        let rtt = |e: &Entry| match live.as_ref() {
+            Some(peers) => peers.get(e.node).and_then(|t| t.get(&e.target)).copied(),
+            None => e.rtt,
+        };
+        let measured = |only: bool| -> Vec<Option<u32>> { self.entries.iter().filter(|e| e.node == via.node && (!only || e.protocol == Some(p))).filter_map(rtt).collect() };
         let got = Some(measured(true)).filter(|g| !g.is_empty()).unwrap_or_else(|| measured(false));
         got.iter().flatten().min().map(|ms| Some(*ms)).or_else(|| (!got.is_empty()).then_some(None))
     }
@@ -166,6 +173,22 @@ static DIRECT: LazyLock<RwLock<HashMap<(&'static str, Protocol), bool>>> = LazyL
 /// Servers reached through another one, for the transport they were planned for.
 static CASCADES: LazyLock<RwLock<(Option<Protocol>, HashMap<&'static str, Cascade>)>> = LazyLock::new(Default::default);
 
+/// Node name → exit `host:port` → what the node measured (`None`: could not reach it).
+pub type Peers = HashMap<String, HashMap<String, Option<u32>>>;
+/// The latest measurements from the live socket; they replace the subscription's once they arrive.
+static LIVE_PEERS: RwLock<Option<Peers>> = RwLock::new(None);
+
+/// Newer measurements of the nodes than the subscription's; `None` goes back to the subscription's. Whether they
+/// changed.
+pub fn set_peers(peers: Option<Peers>) -> bool {
+    let mut live = LIVE_PEERS.write().unwrap();
+    if *live == peers {
+        return false;
+    }
+    *live = peers;
+    true
+}
+
 /// A server the chosen transport does not reach directly, and the server the app goes through to it.
 #[derive(Clone, Copy)]
 pub struct Cascade {
@@ -189,6 +212,16 @@ pub fn offered(p: Protocol) -> Vec<&'static Server> {
     let cascades = CASCADES.read().unwrap();
     let planned = cascades.0 == Some(p);
     all.into_iter().filter(|s| s.has(p) || (planned && cascades.1.contains_key(s.id))).collect()
+}
+
+/// Keep `id` going through `via` (the running tunnel does), whatever the latest plan prefers.
+pub fn pin_cascade(id: &'static str, via: &'static Server, p: Protocol) {
+    let mut cascades = CASCADES.write().unwrap();
+    if cascades.1.get(id).is_some_and(|c| c.via.id == via.id) {
+        return;
+    }
+    let ms = (|| Some(ping(via.id)? + 2 * server(id).reach(via, server(id).chainable(p)?.0)??))();
+    cascades.1.insert(id, Cascade { via, ms });
 }
 
 /// How the app reaches `id` when the chosen transport does not reach it directly.
@@ -822,7 +855,7 @@ mod tests {
         assert_eq!(ids(Protocol::Hmc), ["o-ee-1"], "nothing publishes it: every server stays");
 
         // Cascades: what the backend's nodes measured between themselves decides which server carries which exit.
-        let at = |n: &'static str, rtt: Option<Option<u32>>| Entry { protocol: Some(Protocol::Tls), node: n, address: String::new(), port: 443, sni: String::new(), rtt };
+        let at = |n: &'static str, rtt: Option<Option<u32>>| Entry { protocol: Some(Protocol::Tls), node: n, address: String::new(), port: 443, sni: String::new(), target: String::new(), rtt };
         let with = |s: Server, n: &'static str, entries: Vec<Entry>| Server { node: n, entries, ..s };
         set_servers(vec![
             with(node("c-ee-1", "EE", &[Protocol::Hmc, Protocol::Tls]), "EE-1", vec![]),
@@ -845,6 +878,17 @@ mod tests {
         assert_eq!(server("c-us-4").reach(server("c-ee-1"), Protocol::Hmc), Some(Some(50)), "no HMC entries: any inbound of the exit");
         assert_eq!(best_in("US", Protocol::Hmc), "c-us-4");
         assert_eq!(fastest(Protocol::Hmc).id, "c-lv-1");
+        // Live measurements replace the subscription's: slower, then unreachable, then gone again.
+        let live = |rtt: Option<u32>| Some(Peers::from([("EE-1".to_owned(), HashMap::from([(String::new(), rtt)]))]));
+        assert!(set_peers(live(Some(100))) && !set_peers(live(Some(100))));
+        plan_cascades(Protocol::Hmc, true);
+        assert_eq!((via("c-de-2"), via("c-us-4")), (Some(("c-ee-1", Some(220))), Some(("c-ee-1", Some(220)))));
+        set_peers(live(None));
+        plan_cascades(Protocol::Hmc, true);
+        assert_eq!(via("c-de-2"), Some(("c-lv-1", None)), "EE-1 lost it; LV-1 is no longer known to be cut off");
+        set_peers(None);
+        plan_cascades(Protocol::Hmc, true);
+        assert_eq!(via("c-de-2"), Some(("c-ee-1", Some(40))));
         set_pings([("c-lv-1", Some(500)), ("c-fi-5", Some(400))]);
         assert_eq!(fastest(Protocol::Hmc).id, "c-ee-1", "a direct server before a faster-looking cascade");
 
