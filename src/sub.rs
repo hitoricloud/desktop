@@ -361,6 +361,25 @@ mod tests {
         assert!(fr.relayed(lv, Protocol::Tls).is_none(), "LV-1 is not an entry for FR-10");
     }
 
+    /// HMC through an entry: the entry picks the exit by the handshake host, so the hostname changes, not the SNI.
+    #[test]
+    fn hmc_cascade_sets_the_handshake_host() {
+        let hmc = |address: &str, name: &str| json!({"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": address, "port": 25565, "users": [{"id": "u"}]}]},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost"},
+                "finalmask": {"tcp": [{"type": "hmc", "settings": {"hostname": name, "password": "p"}}]}}});
+        let mut fr_c = host("🇫🇷 Франция #10 - HMC", hmc("185.253.54.133", "play.pika-network.net"));
+        fr_c["meta"] = json!({"hitori": {"node": "FR-10", "entries": [{"node": "UA-1", "address": "95.135.228.26", "port": 25577, "sni": "play.pika-network.net"}]}});
+        let mut ua_c = host("🇺🇦 Украина #1 - HMC", hmc("95.135.228.26", "mc.hypixel.net"));
+        ua_c["meta"] = json!({"hitori": {"node": "UA-1", "entries": []}});
+        let sub = parse(&serde_json::to_vec(&json!([fr_c, ua_c])).unwrap()).unwrap();
+        let (fr, ua) = (&sub.servers[0], &sub.servers[1]);
+        let relayed = fr.relayed(ua, Protocol::Hmc).expect("UA-1 carries FR-10 over HMC");
+        assert_eq!(relayed["settings"]["vnext"][0]["address"], "95.135.228.26");
+        assert_eq!(relayed["settings"]["vnext"][0]["port"], 25577);
+        assert_eq!(relayed["streamSettings"]["finalmask"]["tcp"][0]["settings"]["hostname"], "play.pika-network.net");
+        assert_eq!(relayed["streamSettings"]["tlsSettings"]["serverName"], "localhost");
+    }
+
     /// What the nodes measured comes with every config, also ones over a transport the app does not use.
     #[test]
     fn measurements_from_every_transport() {
