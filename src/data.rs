@@ -114,6 +114,11 @@ impl Server {
         target["address"] = serde_json::json!(e.address);
         target["port"] = serde_json::json!(e.port);
         let stream = &mut o["streamSettings"];
+        // HMC: the entry routes by the host of the Minecraft handshake; the TLS inside stays as it is.
+        if let Some(hmc) = stream["finalmask"]["tcp"].as_array_mut().and_then(|m| m.iter_mut().find(|m| m["type"] == "hmc")) {
+            hmc["settings"]["hostname"] = serde_json::json!(e.sni);
+            return Some(o);
+        }
         for key in ["realitySettings", "tlsSettings"] {
             if stream[key].is_object() {
                 stream[key]["serverName"] = serde_json::json!(e.sni);
