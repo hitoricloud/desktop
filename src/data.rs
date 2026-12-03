@@ -54,11 +54,12 @@ pub struct Server {
     pub variants: Vec<(Protocol, serde_json::Value)>,
     /// Backend node name of this exit (Hitori backend), "" when unknown.
     pub node: &'static str,
-    /// Nodes that carry this exit's traffic as a cascade entry (one tunnel instead of two).
+    /// What the backend's nodes measured to this exit; ranks the first hops tried for automatic cascades.
     pub entries: Vec<Entry>,
 }
 
-/// Dial `address:port` with `sni` to reach the exit through cascade entry `node`.
+/// Dial `address:port` with `sni` to reach the exit through cascade entry `node`; the app only uses what `node`
+/// measured to the exit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     /// `None`: an inbound the app does not connect to (XHTTP); only its measurement counts.
@@ -92,39 +93,17 @@ impl Server {
         self.variants.iter().any(|(q, _)| *q == p)
     }
 
-    /// Whether it can be the first hop of a cascade over `p`; under Hysteria2 hops go over TLS.
-    pub fn carries(&self, p: Protocol) -> bool {
-        self.has(if p == Protocol::Hy2 { Protocol::Tls } else { p })
+    /// The transport this server carries another hop over (client-side cascade): the chosen one when it runs over
+    /// TCP, else TLS, gRPC, HMC. Hysteria2 cannot carry a hop, but an exit behind a hop may use it (UDP inside the
+    /// tunnel).
+    pub fn hop(&self, want: Protocol) -> Option<(Protocol, &serde_json::Value)> {
+        let pick = |p: Protocol| self.variants.iter().find(|(q, _)| *q == p && p != Protocol::Hy2).map(|(q, v)| (*q, v));
+        pick(want).or_else(|| [Protocol::Tls, Protocol::Grpc, Protocol::Hmc].into_iter().find_map(pick))
     }
 
-    /// The exit's outbound dialled at entry `via` when `via`'s node carries it (server-side cascade), else None. Only
-    /// over the chosen transport: an exit without it is reached through a hop over it instead.
-    pub fn relayed(&self, via: &Server, want: Protocol) -> Option<serde_json::Value> {
-        if via.node.is_empty() {
-            return None;
-        }
-        let (p, outbound) = self.chainable(want)?;
-        if p != want && want != Protocol::Hy2 {
-            return None;
-        }
-        let e = self.entries.iter().find(|e| e.protocol == Some(p) && e.node == via.node)?;
-        let mut o = outbound.clone();
-        let settings = &mut o["settings"];
-        let target = if settings["vnext"].is_array() { &mut settings["vnext"][0] } else if settings["servers"].is_array() { &mut settings["servers"][0] } else { settings };
-        target["address"] = serde_json::json!(e.address);
-        target["port"] = serde_json::json!(e.port);
-        let stream = &mut o["streamSettings"];
-        // HMC: the entry routes by the host of the Minecraft handshake; the TLS inside stays as it is.
-        if let Some(hmc) = stream["finalmask"]["tcp"].as_array_mut().and_then(|m| m.iter_mut().find(|m| m["type"] == "hmc")) {
-            hmc["settings"]["hostname"] = serde_json::json!(e.sni);
-            return Some(o);
-        }
-        for key in ["realitySettings", "tlsSettings"] {
-            if stream[key].is_object() {
-                stream[key]["serverName"] = serde_json::json!(e.sni);
-            }
-        }
-        Some(o)
+    /// Whether it can be the first hop of a cascade.
+    pub fn carries(&self, p: Protocol) -> bool {
+        self.hop(p).is_some()
     }
 
     /// What `via`'s node measured to this exit's inbound for transport `p` (any inbound when it measured none for
@@ -143,18 +122,6 @@ impl Server {
         got.iter().flatten().min().map(|ms| Some(*ms)).or_else(|| (!got.is_empty()).then_some(None))
     }
 
-    /// `via`'s node relays to this exit (the backend lists it as an entry).
-    pub fn listed(&self, via: &Server) -> bool {
-        !via.node.is_empty() && self.entries.iter().any(|e| e.node == via.node)
-    }
-
-    /// Transports that can carry another hop (no UDP-only ones).
-    pub fn chainable(&self, want: Protocol) -> Option<(Protocol, &serde_json::Value)> {
-        match self.variant(want) {
-            Some((Protocol::Hy2, _)) | None => self.variant(Protocol::Tls).filter(|(p, _)| *p != Protocol::Hy2),
-            some => some,
-        }
-    }
 }
 
 /// Stand-in while there are no servers, in the current language.
@@ -175,8 +142,12 @@ static NUMBERS: LazyLock<RwLock<HashMap<&'static str, u16>>> = LazyLock::new(Def
 static PINGS: LazyLock<RwLock<HashMap<&'static str, Option<u32>>>> = LazyLock::new(Default::default);
 /// Whether the transport itself answered in the last test of a server, not only another one it offers.
 static DIRECT: LazyLock<RwLock<HashMap<(&'static str, Protocol), bool>>> = LazyLock::new(Default::default);
-/// Servers reached through another one, for the transport they were planned for.
-static CASCADES: LazyLock<RwLock<(Option<Protocol>, HashMap<&'static str, Cascade>)>> = LazyLock::new(Default::default);
+/// Measured round trips through a first hop: (entry, exit) → ms, `None` when nothing answered.
+static ROUTES: LazyLock<RwLock<HashMap<(&'static str, &'static str), Option<u32>>>> = LazyLock::new(Default::default);
+/// Exits the chosen transport does not reach directly → the first hop whose measured route was fastest.
+static CASCADES: LazyLock<RwLock<HashMap<&'static str, Cascade>>> = LazyLock::new(Default::default);
+/// The first hop chosen by hand; latencies are the ones through it.
+static ENTRY: RwLock<Option<&'static str>> = RwLock::new(None);
 
 /// Node name → exit `host:port` → what the node measured (`None`: could not reach it).
 pub type Peers = HashMap<String, HashMap<String, Option<u32>>>;
@@ -194,12 +165,12 @@ pub fn set_peers(peers: Option<Peers>) -> bool {
     true
 }
 
-/// A server the chosen transport does not reach directly, and the server the app goes through to it.
+/// A server the chosen transport does not reach directly, the first hop the app goes through to it, and that route's
+/// measured round trip.
 #[derive(Clone, Copy)]
 pub struct Cascade {
     pub via: &'static Server,
-    /// Estimate: the latency to `via` plus two of the round trips `via` measured to the exit (its connect, then the
-    /// request); `None` when `via` has not measured it.
+    /// `None` only for a pinned cascade whose route was not measured.
     pub ms: Option<u32>,
 }
 
@@ -207,36 +178,41 @@ pub fn servers() -> Vec<&'static Server> {
     SERVERS.read().unwrap().clone()
 }
 
-/// The servers shown for `p`: the ones that publish it and the ones reached through one that does, or all of them
-/// when none publishes it.
-pub fn offered(p: Protocol) -> Vec<&'static Server> {
-    let all = servers();
-    if !all.iter().any(|s| s.has(p)) {
-        return all;
+/// Exactly this server, no stand-in.
+pub fn find(id: &str) -> Option<&'static Server> {
+    SERVERS.read().unwrap().iter().find(|s| s.id == id).copied()
+}
+
+/// Whether `entry` can be the first hop to `exit`: the app chains the exit's tunnel inside the entry's.
+pub fn can_enter(entry: &str, exit: &str, p: Protocol) -> bool {
+    match (find(entry), find(exit)) {
+        (Some(e), Some(x)) => e.id != x.id && e.carries(p) && x.variant(p).is_some(),
+        _ => false,
     }
-    let cascades = CASCADES.read().unwrap();
-    let planned = cascades.0 == Some(p);
-    all.into_iter().filter(|s| s.has(p) || (planned && cascades.1.contains_key(s.id))).collect()
+}
+
+/// Every server that can be the first hop to `exit` over `p`.
+pub fn first_hops(exit: &str, p: Protocol) -> Vec<&'static Server> {
+    servers().into_iter().filter(|e| can_enter(e.id, exit, p)).collect()
 }
 
 /// Keep `id` going through `via` (the running tunnel does), whatever the latest plan prefers.
-pub fn pin_cascade(id: &'static str, via: &'static Server, p: Protocol) {
+pub fn pin_cascade(id: &'static str, via: &'static Server) {
     let mut cascades = CASCADES.write().unwrap();
-    if cascades.1.get(id).is_some_and(|c| c.via.id == via.id) {
+    if cascades.get(id).is_some_and(|c| c.via.id == via.id) {
         return;
     }
-    let ms = (|| Some(ping(via.id)? + 2 * server(id).reach(via, server(id).chainable(p)?.0)??))();
-    cascades.1.insert(id, Cascade { via, ms });
+    cascades.insert(id, Cascade { via, ms: route(via.id, id) });
 }
 
 /// How the app reaches `id` when the chosen transport does not reach it directly.
 pub fn cascade(id: &str) -> Option<Cascade> {
-    CASCADES.read().unwrap().1.get(id).copied()
+    CASCADES.read().unwrap().get(id).copied()
 }
 
 /// Every planned cascade: exit → the server it goes through.
 pub fn cascades() -> HashMap<&'static str, &'static Server> {
-    CASCADES.read().unwrap().1.iter().map(|(id, c)| (*id, c.via)).collect()
+    CASCADES.read().unwrap().iter().map(|(id, c)| (*id, c.via)).collect()
 }
 
 /// Record whether `p` itself answered for a server (not only another of its transports).
@@ -244,39 +220,66 @@ pub fn set_direct(results: impl IntoIterator<Item = (&'static str, Protocol, boo
     DIRECT.write().unwrap().extend(results.into_iter().map(|(id, p, ok)| ((id, p), ok)));
 }
 
-/// Pick a way to every server `p` does not reach directly (it lacks `p`, or `p` did not answer it in the last test):
-/// through another server that `p` reaches, whose node measured the exit as reachable, fastest estimate first.
-/// Servers whose entries were not measured yet go through the fastest node that relays to them. `auto` off (a first
-/// hop chosen by hand) plans nothing.
+/// Record measured routes: (entry, exit) → ms, `None` when nothing answered.
+pub fn set_routes(results: impl IntoIterator<Item = ((&'static str, &'static str), Option<u32>)>) {
+    ROUTES.write().unwrap().extend(results);
+}
+
+/// The route `entry` → `exit`: measured ms, `None` when it did not answer or was not measured (`route_measured`).
+pub fn route(entry: &'static str, exit: &'static str) -> Option<u32> {
+    ROUTES.read().unwrap().get(&(entry, exit)).copied().flatten()
+}
+
+pub fn route_measured(entry: &'static str, exit: &'static str) -> bool {
+    ROUTES.read().unwrap().contains_key(&(entry, exit))
+}
+
+/// Measurements that depend on the transport: after it changes they are stale.
+pub fn clear_routes() {
+    ROUTES.write().unwrap().clear();
+    CASCADES.write().unwrap().clear();
+}
+
+/// The first hop chosen by hand (`None`: straight to the exit or through its automatic cascade).
+pub fn set_entry(entry: Option<&'static str>) {
+    *ENTRY.write().unwrap() = entry;
+}
+
+/// It was measured directly and `p` does not get there: nothing answered, or only another of its transports did.
+pub fn needs_cascade(x: &Server, p: Protocol) -> bool {
+    let direct_failed = x.has(p) && DIRECT.read().unwrap().get(&(x.id, p)) == Some(&false);
+    match PINGS.read().unwrap().get(x.id) {
+        Some(None) => true,
+        Some(Some(_)) => direct_failed,
+        None => false,
+    }
+}
+
+/// First hops worth measuring for an exit `p` does not reach: servers that answered directly and can carry a hop, the
+/// ones the backend's nodes measured as close to the exit first, then by their own latency.
+pub fn cascade_candidates(x: &'static Server, p: Protocol, limit: usize) -> Vec<&'static Server> {
+    let Some((q, _)) = x.variant(p) else { return vec![] };
+    let mut list: Vec<_> = servers().into_iter().filter(|e| e.id != x.id && ping(e.id).is_some() && e.carries(p) && !needs_cascade(e, p)).collect();
+    list.sort_by_key(|e| (x.reach(e, q).flatten().unwrap_or(u32::MAX), ping(e.id)));
+    list.truncate(limit);
+    list
+}
+
+/// Every exit `p` does not reach directly goes through the first hop whose measured route was fastest. `auto` off (a
+/// first hop chosen by hand) plans nothing.
 pub fn plan_cascades(p: Protocol, auto: bool) {
     let all = servers();
     let mut out = HashMap::new();
     if auto {
-        let published = all.iter().any(|s| s.has(p));
-        let pings = PINGS.read().unwrap();
-        let direct = DIRECT.read().unwrap();
-        let failed = |s: &Server| s.has(p) && direct.get(&(s.id, p)) == Some(&false);
-        for x in &all {
-            let reached = (!published || x.has(p)) && !matches!(pings.get(x.id), Some(None)) && !failed(x);
-            let Some((q, _)) = x.chainable(p).filter(|_| !reached) else { continue };
-            let best = all
-                .iter()
-                .filter(|e| e.id != x.id && e.carries(p) && !failed(e))
-                .filter_map(|e| {
-                    let ping = pings.get(e.id).copied().flatten()?;
-                    match x.reach(e, q) {
-                        Some(Some(rtt)) => Some(((0, ping + 2 * rtt), Cascade { via: e, ms: Some(ping + 2 * rtt) })),
-                        None if x.listed(e) => Some(((1, ping), Cascade { via: e, ms: None })),
-                        _ => None,
-                    }
-                })
-                .min_by_key(|(rank, _)| *rank);
-            if let Some((_, c)) = best {
+        let routes = ROUTES.read().unwrap();
+        for x in all.iter().filter(|x| needs_cascade(x, p)) {
+            let best = all.iter().filter(|e| e.id != x.id).filter_map(|e| routes.get(&(e.id, x.id)).copied().flatten().map(|ms| Cascade { via: e, ms: Some(ms) })).min_by_key(|c| c.ms);
+            if let Some(c) = best {
                 out.insert(x.id, c);
             }
         }
     }
-    *CASCADES.write().unwrap() = (Some(p), out);
+    *CASCADES.write().unwrap() = out;
 }
 
 /// Transports at least one server publishes, in menu order.
@@ -285,9 +288,19 @@ pub fn protocols() -> Vec<Protocol> {
     Protocol::ALL.into_iter().filter(|p| all.iter().any(|s| s.has(*p))).collect()
 }
 
-pub fn set_servers(list: Vec<Server>) {
+/// Replace the server list; whether any server or its outbounds changed.
+pub fn set_servers(list: Vec<Server>) -> bool {
+    let same = {
+        let old = SERVERS.read().unwrap();
+        old.len() == list.len() && old.iter().zip(&list).all(|(a, b)| a.id == b.id && a.variants == b.variants)
+    };
     *NUMBERS.write().unwrap() = numbers(&list.iter().map(|s| s.id).collect::<Vec<_>>());
     *SERVERS.write().unwrap() = list.into_iter().map(|s| &*Box::leak(Box::new(s))).collect();
+    // Routes go through outbounds that may have changed; they are measured again.
+    if !same {
+        clear_routes();
+    }
+    !same
 }
 
 /// FNV-1a: the same on every run and Rust version, unlike the std hasher.
@@ -347,7 +360,7 @@ pub fn relabel() {
     }
 }
 
-/// Measured round trip through the server (the latency test), if it answered.
+/// Measured straight to the server, no first hop, if it answered.
 pub fn ping(id: &str) -> Option<u32> {
     PINGS.read().unwrap().get(id).copied().flatten()
 }
@@ -363,27 +376,37 @@ pub fn set_loads(loads: impl IntoIterator<Item = (&'static str, u8)>) {
     LOADS.write().unwrap().extend(loads.into_iter().map(|(id, l)| (id, l.min(100))));
 }
 
-/// The last latency test got no answer from this server, and nothing reaches it through another.
-pub fn timed_out(id: &str) -> bool {
-    PINGS.read().unwrap().get(id).is_some_and(Option::is_none) && cascade(id).is_none()
+/// The first hop chosen by hand, unless it is `id` itself.
+fn entry_for(id: &str) -> Option<&'static str> {
+    ENTRY.read().unwrap().filter(|e| *e != id)
 }
 
-/// The round trip a connection there would have: measured directly, else estimated through its cascade.
-pub fn latency(id: &str) -> Option<u32> {
-    match cascade(id) {
-        Some(c) => c.ms,
-        None => ping(id),
+/// The route to `id` was measured and did not answer: through the chosen first hop, else directly with no cascade
+/// to take its place.
+pub fn timed_out(id: &'static str) -> bool {
+    match entry_for(id) {
+        Some(e) => route_measured(e, id) && route(e, id).is_none(),
+        None => PINGS.read().unwrap().get(id).is_some_and(Option::is_none) && cascade(id).is_none(),
     }
 }
 
-/// Order for picking a server: measured directly, then through a cascade, then not measured, then timed out.
-fn rank(id: &str) -> (u8, u32) {
-    match (cascade(id), ping(id)) {
-        (Some(Cascade { ms: Some(ms), .. }), _) => (1, ms),
-        (Some(_), _) => (3, 0),
-        (None, Some(ms)) => (0, ms),
-        (None, None) if timed_out(id) => (4, 0),
-        (None, None) => (2, 0),
+/// The round trip a connection to `id` would have now: through the chosen first hop, else directly or through its
+/// automatic cascade.
+pub fn latency(id: &'static str) -> Option<u32> {
+    match (entry_for(id), cascade(id)) {
+        (Some(e), _) => route(e, id),
+        (None, Some(c)) => c.ms,
+        (None, None) => ping(id),
+    }
+}
+
+/// Order for picking a server: reached directly, then through a cascade, then not measured, then timed out.
+fn rank(id: &'static str) -> (u8, u32) {
+    match latency(id) {
+        Some(ms) if cascade(id).is_some() && entry_for(id).is_none() => (1, ms),
+        Some(ms) => (0, ms),
+        None if timed_out(id) => (3, 0),
+        None => (2, 0),
     }
 }
 
@@ -401,22 +424,22 @@ pub fn by_latency(list: &mut [&'static Server]) {
     });
 }
 
-/// Lowest measured latency among the servers shown for `p`, direct ones before cascades; the first one until
-/// something is measured.
-pub fn fastest(p: Protocol) -> &'static Server {
-    let all = offered(p);
+/// Lowest measured latency, reached directly before through a cascade; the first server until something is
+/// measured.
+pub fn fastest() -> &'static Server {
+    let all = servers();
     all.iter().map(|s| (rank(s.id), *s)).filter(|((tier, _), _)| *tier < 2).min_by_key(|(r, _)| *r).map(|(_, s)| s).or_else(|| all.first().copied()).unwrap_or_else(none)
 }
 
 /// A country's best server: lowest measured latency (direct before cascades), then lowest load among the ones that
 /// did not time out.
-pub fn best_in(code: &str, p: Protocol) -> &'static str {
-    let all: Vec<_> = offered(p).into_iter().filter(|s| s.code == code).collect();
+pub fn best_in(code: &str) -> &'static str {
+    let all: Vec<_> = servers().into_iter().filter(|s| s.code == code).collect();
     let loads = LOADS.read().unwrap();
     all.iter()
         .min_by_key(|s| {
             let (tier, ms) = rank(s.id);
-            (tier, ms, if tier == 4 { 0 } else { loads.get(s.id).copied().unwrap_or(100) })
+            (tier, ms, if tier == 3 { 0 } else { loads.get(s.id).copied().unwrap_or(100) })
         })
         .map_or("none", |s| s.id)
 }
@@ -809,10 +832,11 @@ mod tests {
         assert!(steam.contains(&"steamwebhelper".to_owned()) && steam.contains(&".steam-wrapped".to_owned()));
     }
 
+    /// The only test that sets the global server list and the chosen first hop.
     #[test]
-    fn latency_order_and_timeouts() {
-        let node = |id: &'static str| &*Box::leak(Box::new(Server { id, country: "", code: "", city: "", ip: "", lat: 0., lon: 0., variants: vec![], node: "", entries: vec![] }));
-        let mut list = vec![node("t-never"), node("t-dead"), node("t-slow"), node("t-fast")];
+    fn cascades_are_measured_routes() {
+        let bare = |id: &'static str| &*Box::leak(Box::new(Server { id, country: "", code: "", city: "", ip: "", lat: 0., lon: 0., variants: vec![], node: "", entries: vec![] }));
+        let mut list = vec![bare("t-never"), bare("t-dead"), bare("t-slow"), bare("t-fast")];
         set_pings([("t-dead", None), ("t-slow", Some(300)), ("t-fast", Some(40))]);
         by_latency(&mut list);
         assert_eq!(list.iter().map(|s| s.id).collect::<Vec<_>>(), ["t-fast", "t-slow", "t-dead", "t-never"]);
@@ -820,12 +844,9 @@ mod tests {
         assert_eq!((ping("t-dead"), ping("t-fast")), (None, Some(40)));
         set_pings([("t-dead", Some(90))]);
         assert!(!timed_out("t-dead"), "a later answer replaces the timeout");
-    }
 
-    /// The only test that sets the global server list.
-    #[test]
-    fn servers_without_the_protocol_are_hidden() {
-        let node = |id: &str, code: &str, protos: &[Protocol]| Server {
+        use Protocol::*;
+        let node = |id: &str, code: &str, protos: &[Protocol], entries: Vec<Entry>| Server {
             id: intern(id),
             country: "",
             code: intern(code),
@@ -834,77 +855,64 @@ mod tests {
             lat: 0.,
             lon: 0.,
             variants: protos.iter().map(|p| (*p, serde_json::Value::Null)).collect(),
-            node: "",
-            entries: vec![],
+            node: intern(&id[2..].to_uppercase()),
+            entries,
         };
-        set_servers(vec![
-            node("o-ee-1", "EE", &[Protocol::Tls, Protocol::Grpc, Protocol::Hy2]),
-            node("o-de-2", "DE", &[Protocol::Grpc, Protocol::Hmc]),
-            node("o-de-3", "DE", &[Protocol::Tls]),
-        ]);
-        set_pings([("o-ee-1", Some(20)), ("o-de-2", Some(90)), ("o-de-3", Some(30))]);
-        let ids = |p| offered(p).iter().map(|s| s.id).collect::<Vec<_>>();
-        assert_eq!(ids(Protocol::Tls), ["o-ee-1", "o-de-3"]);
-        assert_eq!(ids(Protocol::Hmc), ["o-de-2"]);
-        assert_eq!(protocols(), Protocol::ALL, "each transport is published somewhere");
-        assert_eq!(fastest(Protocol::Hmc).id, "o-de-2", "the fastest server with the transport, not overall");
-        assert_eq!(fastest(Protocol::Tls).id, "o-ee-1");
-        assert_eq!(best_in("DE", Protocol::Tls), "o-de-3");
-        assert_eq!(best_in("DE", Protocol::Hmc), "o-de-2");
-        assert_eq!(best_in("EE", Protocol::Hmc), "none", "no such server in that country");
-        let de = server("o-de-2");
-        assert!(de.carries(Protocol::Grpc) && !de.carries(Protocol::Hy2), "under Hysteria2 a first hop needs TLS");
+        let at = |n: &'static str, rtt: Option<Option<u32>>| Entry { protocol: Some(Tls), node: n, address: String::new(), port: 443, sni: String::new(), target: String::new(), rtt };
+        let list = || {
+            vec![
+                node("c-ee-1", "EE", &[Hmc, Tls], vec![]),
+                node("c-de-2", "DE", &[Tls, Grpc], vec![at("EE-1", Some(Some(10))), at("LV-1", Some(None))]),
+                node("c-lv-1", "LV", &[Hmc], vec![]),
+                node("c-ru-3", "RU", &[Hy2], vec![]),
+                node("c-us-4", "US", &[Hmc, Tls], vec![]),
+            ]
+        };
+        assert!(set_servers(list()));
+        let ids = |v: Vec<&'static Server>| v.iter().map(|s| s.id).collect::<Vec<_>>();
 
-        set_servers(vec![node("o-ee-1", "EE", &[Protocol::Tls])]);
-        assert_eq!(protocols(), [Protocol::Tls]);
-        assert_eq!(ids(Protocol::Hmc), ["o-ee-1"], "nothing publishes it: every server stays");
+        // Any TCP transport carries a hop; the exit behind it may use any of its own, Hysteria2 included.
+        let de = server("c-de-2");
+        assert_eq!((de.hop(Hmc).map(|h| h.0), de.hop(Grpc).map(|h| h.0), de.hop(Hy2).map(|h| h.0)), (Some(Tls), Some(Grpc), Some(Tls)));
+        assert!(!server("c-ru-3").carries(Tls), "Hysteria2 only: no hop");
+        assert!(can_enter("c-ee-1", "c-ru-3", Hmc) && !can_enter("c-ru-3", "c-ee-1", Hmc) && !can_enter("c-ee-1", "c-ee-1", Hmc));
+        assert_eq!(ids(first_hops("c-ru-3", Hmc)), ["c-ee-1", "c-de-2", "c-lv-1", "c-us-4"]);
+        assert_eq!(protocols(), Protocol::ALL);
 
-        // Cascades: what the backend's nodes measured between themselves decides which server carries which exit.
-        let at = |n: &'static str, rtt: Option<Option<u32>>| Entry { protocol: Some(Protocol::Tls), node: n, address: String::new(), port: 443, sni: String::new(), target: String::new(), rtt };
-        let with = |s: Server, n: &'static str, entries: Vec<Entry>| Server { node: n, entries, ..s };
-        set_servers(vec![
-            with(node("c-ee-1", "EE", &[Protocol::Hmc, Protocol::Tls]), "EE-1", vec![]),
-            with(node("c-de-2", "DE", &[Protocol::Tls, Protocol::Grpc]), "DE-2", vec![at("EE-1", Some(Some(10))), Entry { protocol: Some(Protocol::Grpc), ..at("EE-1", Some(None)) }, at("LV-1", Some(None)), at("FI-5", None)]),
-            with(node("c-lv-1", "LV", &[Protocol::Hmc]), "LV-1", vec![]),
-            with(node("c-fr-3", "FR", &[Protocol::Tls]), "FR-3", vec![]),
-            with(node("c-us-4", "US", &[Protocol::Hmc, Protocol::Tls]), "US-4", vec![at("EE-1", Some(Some(50)))]),
-            with(node("c-fi-5", "FI", &[Protocol::Hmc]), "FI-5", vec![]),
-        ]);
-        set_pings([("c-ee-1", Some(20)), ("c-de-2", Some(30)), ("c-lv-1", Some(5)), ("c-fr-3", Some(40)), ("c-us-4", Some(60)), ("c-fi-5", Some(7))]);
-        set_direct([("c-us-4", Protocol::Hmc, false)]);
-        plan_cascades(Protocol::Hmc, true);
+        set_pings([("c-ee-1", Some(20)), ("c-de-2", None), ("c-lv-1", Some(5)), ("c-ru-3", Some(40)), ("c-us-4", Some(60))]);
+        set_direct([("c-ee-1", Hmc, true), ("c-lv-1", Hmc, true), ("c-us-4", Hmc, false)]);
+        let needs = |id| needs_cascade(server(id), Hmc);
+        assert!(needs("c-de-2") && needs("c-us-4"), "no answer; HMC itself did not get through");
+        assert!(!needs("c-ee-1") && !needs("c-ru-3"), "answered; without HMC it connects over its own");
+        assert_eq!(ids(cascade_candidates(de, Hmc, 3)), ["c-ee-1", "c-lv-1"], "EE-1 measured DE-2 close; LV-1 could not reach it; US-4 needs a cascade itself");
+        assert_eq!(ids(cascade_candidates(de, Hmc, 1)), ["c-ee-1"]);
+
+        plan_cascades(Hmc, true);
+        assert!(cascade("c-de-2").is_none(), "nothing measured through a first hop yet: no guesses");
+        set_routes([(("c-ee-1", "c-de-2"), Some(70)), (("c-lv-1", "c-de-2"), Some(50)), (("c-ee-1", "c-us-4"), None), (("c-lv-1", "c-us-4"), Some(90))]);
+        plan_cascades(Hmc, true);
         let via = |id| cascade(id).map(|c| (c.via.id, c.ms));
-        assert_eq!(via("c-de-2"), Some(("c-ee-1", Some(40))), "LV-1 cannot reach it; a measured route beats the faster unmeasured FI-5");
-        assert_eq!(via("c-us-4"), Some(("c-ee-1", Some(120))), "has HMC, but HMC did not get through directly");
-        assert_eq!((via("c-ee-1"), via("c-fr-3")), (None, None), "reached directly; no node relays FR-3");
-        assert_eq!(ids(Protocol::Hmc), ["c-ee-1", "c-de-2", "c-lv-1", "c-us-4", "c-fi-5"]);
-        assert_eq!((latency("c-de-2"), ping("c-de-2")), (Some(40), Some(30)));
-        assert_eq!((server("c-de-2").reach(server("c-ee-1"), Protocol::Tls), server("c-de-2").reach(server("c-ee-1"), Protocol::Grpc)), (Some(Some(10)), Some(None)), "per inbound");
-        assert_eq!(server("c-us-4").reach(server("c-ee-1"), Protocol::Hmc), Some(Some(50)), "no HMC entries: any inbound of the exit");
-        assert_eq!(best_in("US", Protocol::Hmc), "c-us-4");
-        assert_eq!(fastest(Protocol::Hmc).id, "c-lv-1");
-        // Live measurements replace the subscription's: slower, then unreachable, then gone again.
-        let live = |rtt: Option<u32>| Some(Peers::from([("EE-1".to_owned(), HashMap::from([(String::new(), rtt)]))]));
-        assert!(set_peers(live(Some(100))) && !set_peers(live(Some(100))));
-        plan_cascades(Protocol::Hmc, true);
-        assert_eq!((via("c-de-2"), via("c-us-4")), (Some(("c-ee-1", Some(220))), Some(("c-ee-1", Some(220)))));
-        set_peers(live(None));
-        plan_cascades(Protocol::Hmc, true);
-        assert_eq!(via("c-de-2"), Some(("c-lv-1", None)), "EE-1 lost it; LV-1 is no longer known to be cut off");
-        set_peers(None);
-        plan_cascades(Protocol::Hmc, true);
-        assert_eq!(via("c-de-2"), Some(("c-ee-1", Some(40))));
-        set_pings([("c-lv-1", Some(500)), ("c-fi-5", Some(400))]);
-        assert_eq!(fastest(Protocol::Hmc).id, "c-ee-1", "a direct server before a faster-looking cascade");
+        assert_eq!((via("c-de-2"), via("c-us-4")), (Some(("c-lv-1", Some(50))), Some(("c-lv-1", Some(90)))), "the fastest measured route");
+        assert_eq!((via("c-ee-1"), via("c-ru-3")), (None, None));
+        assert_eq!((latency("c-de-2"), latency("c-ru-3"), timed_out("c-de-2")), (Some(50), Some(40), false));
+        assert_eq!(fastest().id, "c-lv-1");
+        set_pings([("c-lv-1", Some(500))]);
+        assert_eq!(fastest().id, "c-ee-1", "reached directly before a faster cascade");
+        assert_eq!((best_in("DE"), best_in("FR")), ("c-de-2", "none"));
 
-        set_pings([("c-ee-1", None)]);
-        plan_cascades(Protocol::Hmc, true);
-        assert_eq!(via("c-de-2"), Some(("c-fi-5", None)), "only a relaying node that was not measured is left");
-        assert!(timed_out("c-ee-1") && !timed_out("c-de-2"));
-        plan_cascades(Protocol::Hmc, false);
-        assert_eq!(ids(Protocol::Hmc), ["c-ee-1", "c-lv-1", "c-us-4", "c-fi-5"], "a first hop chosen by hand: no cascades");
-        plan_cascades(Protocol::Tls, true);
-        assert_eq!(ids(Protocol::Hmc), ["c-ee-1", "c-lv-1", "c-us-4", "c-fi-5"], "cascades planned for another transport");
+        // A first hop chosen by hand: every latency is the route through it, no automatic cascades.
+        set_entry(Some("c-ee-1"));
+        plan_cascades(Hmc, false);
+        assert_eq!((latency("c-de-2"), latency("c-ee-1"), latency("c-ru-3")), (Some(70), Some(20), None));
+        assert!(timed_out("c-us-4") && !timed_out("c-ru-3"), "measured without an answer; not measured");
+        set_entry(None);
+
+        pin_cascade("c-de-2", server("c-ee-1"));
+        assert_eq!(via("c-de-2"), Some(("c-ee-1", Some(70))), "the running tunnel's cascade stays shown");
+        assert!(!set_servers(list()) && route_measured("c-ee-1", "c-de-2"), "the same servers keep their routes");
+        let mut other = list();
+        other[1].variants[0].1 = serde_json::json!({"rotated": true});
+        assert!(set_servers(other) && !route_measured("c-ee-1", "c-de-2") && cascade("c-de-2").is_none(), "new keys: routes measured again");
         set_servers(vec![]);
     }
 

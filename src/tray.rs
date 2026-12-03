@@ -330,13 +330,13 @@ impl ksni::Tray for TrayIcon {
                 label: t!("tray.location").into(),
                 submenu: vec![
                     RadioGroup {
-                        selected: data::offered(self.protocol).iter().position(|s| s.id == self.server_id).unwrap_or(0),
+                        selected: data::servers().iter().position(|s| s.id == self.server_id).unwrap_or(0),
                         select: Box::new(|t: &mut Self, i| {
-                            if let Some(s) = data::offered(t.protocol).get(i) {
+                            if let Some(s) = data::servers().get(i) {
                                 drop(t.tx.send_blocking(Msg::Go(s.id)));
                             }
                         }),
-                        options: data::offered(self.protocol).iter().map(|s| RadioItem { label: format!("{} · {}", s.country, s.city), ..Default::default() }).collect(),
+                        options: data::servers().iter().map(|s| RadioItem { label: format!("{} · {}", s.country, s.city), ..Default::default() }).collect(),
                     }
                     .into(),
                 ],
@@ -417,7 +417,7 @@ mod native {
         };
         let _ = menu.append(&item(&status(conn, server_id), None, &mut actions));
         let _ = menu.append(&item(if conn == Conn::Off { t!("tray.connect") } else { t!("tray.disconnect") }, Some(Msg::Power), &mut actions));
-        let places: Vec<CheckMenuItem> = data::offered(protocol)
+        let places: Vec<CheckMenuItem> = data::servers()
             .into_iter()
             .map(|s| {
                 let item = CheckMenuItem::new(format!("{} · {}", s.country, s.city), true, s.id == server_id, None);
