@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -220,11 +220,6 @@ impl Plan {
     pub fn cascade_entry(&self) -> Option<&'static Server> {
         self.entry.or_else(|| self.cascades.get(self.exit.id).copied()).filter(|e| e.id != self.exit.id)
     }
-
-    /// The first hop chosen by hand; latency tests go through it, not through planned cascades.
-    pub fn chosen_entry(&self) -> Option<&'static Server> {
-        self.entry.filter(|e| e.id != self.exit.id)
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -233,6 +228,26 @@ pub struct Ports {
     pub metrics: u16,
     /// `ping-in`: the proxy user names a server and the request leaves through that server alone.
     pub ping: u16,
+    /// `bypass-in` (TUN mode): a SOCKS listener that sends everything out directly, past the TUN, for the measuring
+    /// core's first hops.
+    pub bypass: u16,
+}
+
+/// A route to measure: `exit` directly, or chained inside `entry`.
+#[derive(Clone, Copy)]
+pub struct Route {
+    pub entry: Option<&'static Server>,
+    pub exit: &'static Server,
+}
+
+impl Route {
+    pub fn direct(exit: &'static Server) -> Self {
+        Self { entry: None, exit }
+    }
+
+    pub fn through(entry: &'static Server, exit: &'static Server) -> Self {
+        Self { entry: Some(entry), exit }
+    }
 }
 
 pub fn free_port() -> u16 {
@@ -275,16 +290,12 @@ impl Outbounds {
             }
             return Some(tag);
         };
-        let (p, last) = exit.chainable(protocol)?;
+        let (p, last) = exit.variant(protocol)?;
         let tag = format!("c-{}-{}{}", via.id, exit.id, suffix(p));
         if self.has(&tag) {
             return Some(tag);
         }
-        if let Some(outbound) = exit.relayed(via, p) {
-            self.list.push(tagged(outbound, &tag));
-            return Some(tag);
-        }
-        let (hp, first) = via.chainable(protocol)?;
+        let (hp, first) = via.hop(protocol)?;
         let hop = format!("h-{}{}", via.id, suffix(hp));
         if !self.has(&hop) {
             self.list.push(tagged(first.clone(), &hop));
@@ -313,23 +324,26 @@ pub fn config(plan: &Plan, ports: Ports) -> Result<Value, String> {
     let apps: &[(&'static str, AppRule)] = if crate::os::PER_APP { &plan.apps } else { &[] };
     let entry = plan.cascade_entry();
     let mut out = Outbounds { list: vec![], protocol: plan.protocol };
+    // The exit's tunnel runs inside the first hop's (client-side cascade).
     let main = match entry {
-        Some(e) if exit.relayed(e, plan.protocol).is_some() => tagged(exit.relayed(e, plan.protocol).unwrap(), "proxy"),
         Some(e) => {
-            let hop = e.chainable(plan.protocol).ok_or(t!("xray.error.first_no_transport"))?.1.clone();
+            let hop = e.hop(plan.protocol).ok_or(t!("xray.error.first_no_transport"))?.1.clone();
             out.list.push(tagged(hop, "entry"));
-            let last = exit.chainable(plan.protocol).ok_or(t!("xray.error.exit_no_transport"))?.1.clone();
+            let last = exit.variant(plan.protocol).ok_or(t!("xray.error.exit_no_transport"))?.1.clone();
             with_sockopt(tagged(last, "proxy"), "dialerProxy", json!("entry"))
         }
         None => tagged(exit.variant(plan.protocol).ok_or(t!("xray.error.no_transport"))?.1.clone(), "proxy"),
     };
     out.list.insert(0, main);
-    let routed = ping_routes(&mut out, &plan.servers, plan.chosen_entry());
+    // Every server straight from here; routes through first hops are measured by a throwaway core.
+    let direct: Vec<Route> = plan.servers.iter().map(|s| Route::direct(s)).collect();
+    let routed = ping_routes(&mut out, &direct);
     let (ping_in, ping_rules) = ping_in(&routed, ports.ping);
 
     let mut rules = vec![];
     if tun {
         rules.push(json!({"type": "field", "inboundTag": ["tun"], "port": "53", "outboundTag": "dns-out"}));
+        rules.push(field(json!({"inboundTag": ["bypass-in"]}), "direct"));
     }
     rules.extend(ping_rules);
     let dns_route = match (plan.dns.mode, plan.dns.direct) {
@@ -437,6 +451,8 @@ pub fn config(plan: &Plan, ports: Ports) -> Result<Value, String> {
     let mut inbounds = vec![json!({"tag": "probe-in", "listen": "127.0.0.1", "port": ports.probe, "protocol": "http"}), ping_in];
     if tun {
         inbounds.push(json!({"tag": "tun", "port": 0, "protocol": "tun", "settings": tun_settings(&plan.dns.resolver(&plan.sub_dns)), "sniffing": sniff}));
+        let account = json!({"user": "bypass", "pass": bypass_pass()});
+        inbounds.push(json!({"tag": "bypass-in", "listen": "127.0.0.1", "port": ports.bypass, "protocol": "socks", "settings": {"auth": "password", "accounts": [account], "udp": true}}));
     }
     if !tun || plan.proxy.lan() {
         let p = &plan.proxy;
@@ -489,32 +505,48 @@ pub fn selftest_config(metrics: u16) -> Value {
 
 const PING_PASS: &str = "ping";
 
-/// `ping-in` user for one server over one transport: `ee-1-Hy2`.
-fn ping_user(id: &str, p: Protocol) -> &'static str {
-    crate::data::intern(&format!("{id}-{p:?}"))
+/// Password of the running core's `bypass-in`, new every launch, so other programs cannot use it to leave past the
+/// TUN.
+fn bypass_pass() -> &'static str {
+    static PASS: LazyLock<String> = LazyLock::new(|| {
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes).expect("system randomness");
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    });
+    &PASS
 }
 
-/// A `ping-in` user and its outbound for every transport of every server, through cascade entry `via` when one is
-/// chosen (the entry itself directly), so the latency is the one a connection there would have.
-fn ping_routes(out: &mut Outbounds, servers: &[&'static Server], via: Option<&'static Server>) -> Vec<(&'static str, String)> {
+/// `ping-in` user for one route over one transport: `ee-1-Hy2`, through a first hop `de-2>ee-1-Hy2`.
+fn ping_user(r: Route, p: Protocol) -> &'static str {
+    let exit = r.exit.id;
+    crate::data::intern(&match r.entry {
+        Some(e) => format!("{}>{exit}-{p:?}", e.id),
+        None => format!("{exit}-{p:?}"),
+    })
+}
+
+/// A `ping-in` user and its outbound for every transport of every route, so the latency is the one a connection
+/// there would have.
+fn ping_routes(out: &mut Outbounds, routes: &[Route]) -> Vec<(&'static str, String)> {
     let mut routed = vec![];
-    for s in servers {
-        for p in ping_protocols(s, out.protocol, via) {
-            if let Some(tag) = out.route(s, via, p) {
-                routed.push((ping_user(s.id, p), tag));
+    for r in routes {
+        for p in ping_protocols(*r, out.protocol) {
+            if let Some(tag) = out.route(r.exit, r.entry, p) {
+                routed.push((ping_user(*r, p), tag));
             }
         }
     }
     routed
 }
 
-/// Transports a server is measured over, the one a connection would use first; behind an entry only those that can
-/// follow a hop.
-fn ping_protocols(s: &Server, protocol: Protocol, via: Option<&Server>) -> Vec<Protocol> {
-    let cascaded = via.is_some_and(|v| v.id != s.id);
-    let pick = |p: Protocol| if cascaded { s.chainable(p) } else { s.variant(p) }.map(|(p, _)| p);
+/// Transports a route is measured over, the one a connection would use first; none when the first hop cannot carry
+/// another.
+fn ping_protocols(r: Route, protocol: Protocol) -> Vec<Protocol> {
+    if r.entry.is_some_and(|e| e.id != r.exit.id && !e.carries(protocol)) {
+        return vec![];
+    }
     let mut list: Vec<Protocol> = vec![];
-    for p in pick(protocol).into_iter().chain(s.variants.iter().filter_map(|(p, _)| pick(*p))) {
+    for p in r.exit.variant(protocol).map(|(p, _)| p).into_iter().chain(r.exit.variants.iter().map(|(p, _)| *p)) {
         if !list.contains(&p) {
             list.push(p);
         }
@@ -522,9 +554,9 @@ fn ping_protocols(s: &Server, protocol: Protocol, via: Option<&Server>) -> Vec<P
     list
 }
 
-/// The server's `ping-in` users, the transport a connection would use first.
-fn ping_users(s: &Server, protocol: Protocol, via: Option<&Server>) -> Vec<&'static str> {
-    ping_protocols(s, protocol, via).into_iter().map(|p| ping_user(s.id, p)).collect()
+/// The route's `ping-in` users, the transport a connection would use first.
+fn ping_users(r: Route, protocol: Protocol) -> Vec<&'static str> {
+    ping_protocols(r, protocol).into_iter().map(|p| ping_user(r, p)).collect()
 }
 
 /// The `ping-in` inbound (one proxy user per server and transport) and the rules sending each user out through its
@@ -536,11 +568,18 @@ fn ping_in(routed: &[(&'static str, String)], port: u16) -> (Value, Vec<Value>) 
     (json!({"tag": "ping-in", "listen": "127.0.0.1", "port": port, "protocol": "http", "settings": {"accounts": accounts}}), rules)
 }
 
-/// One-off core that only measures servers (used while disconnected).
-pub fn probe_config(servers: &[&'static Server], protocol: Protocol, via: Option<&'static Server>, ping: u16) -> Value {
+/// One-off core that only measures routes. Beside a TUN its first hops leave through the running core's `bypass-in`
+/// (`bypass`: that port), which sends them out directly.
+pub fn probe_config(routes: &[Route], protocol: Protocol, ping: u16, bypass: Option<u16>) -> Value {
     let mut out = Outbounds { list: vec![], protocol };
-    let routed = ping_routes(&mut out, servers, via);
+    let routed = ping_routes(&mut out, routes);
     let (inbound, rules) = ping_in(&routed, ping);
+    if let Some(port) = bypass {
+        // Chained outbounds dial through their hop, which dials through the bypass.
+        out.list = out.list.into_iter().map(|o| if o["streamSettings"]["sockopt"]["dialerProxy"].is_string() { o } else { with_sockopt(o, "dialerProxy", json!("bypass")) }).collect();
+        let server = json!({"address": "127.0.0.1", "port": port, "users": [{"user": "bypass", "pass": bypass_pass()}]});
+        out.list.push(json!({"tag": "bypass", "protocol": "socks", "settings": {"servers": [server]}}));
+    }
     out.list.push(json!({"tag": "block", "protocol": "blackhole"}));
     json!({"log": {"loglevel": "error"}, "inbounds": [inbound], "outbounds": out.list, "routing": {"rules": rules}})
 }
@@ -639,8 +678,6 @@ pub struct Core {
     pub ports: Ports,
     /// Started in TUN mode.
     pub tun: bool,
-    /// Cascade entry its `ping-in` routes go through.
-    pub entry: Option<&'static Server>,
     proxy: LocalProxy,
     /// The system proxy points at this core until this is dropped.
     system_proxy: Option<crate::sysproxy::Active>,
@@ -652,13 +689,13 @@ impl Core {
     /// Start and wait until it serves, writing its output to `log`; TUN mode may wait for the administrator's password.
     pub fn start(plan: &Plan, log: Log) -> Result<Core, String> {
         let xray = xray_path().ok_or(t!("xray.error.core_missing"))?;
-        let ports = Ports { probe: free_port(), metrics: free_port(), ping: free_port() };
+        let ports = Ports { probe: free_port(), metrics: free_port(), ping: free_port(), bypass: free_port() };
         let path = crate::store::runtime_dir().join("core.json");
         let config = config(plan, ports)?;
         let assets = crate::geo::ensure(&config);
         if plan.tun {
             let helper = crate::helper::Link::open(&xray, &path, &config, plan.kill_switch, &assets, &log)?;
-            return Ok(Core { child: None, helper: Some(helper), ports, tun: true, entry: plan.chosen_entry(), proxy: plan.proxy.clone(), system_proxy: None, log, path });
+            return Ok(Core { child: None, helper: Some(helper), ports, tun: true, proxy: plan.proxy.clone(), system_proxy: None, log, path });
         }
         write_config(&path, &config)?;
         let mut cmd = Command::new(&xray);
@@ -667,7 +704,7 @@ impl Core {
         // The core logs to stdout; stderr carries Go panics.
         log.follow(child.stdout.take().unwrap());
         log.follow(child.stderr.take().unwrap());
-        let mut core = Core { child: Some(child), helper: None, ports, tun: false, entry: plan.chosen_entry(), proxy: plan.proxy.clone(), system_proxy: None, log, path };
+        let mut core = Core { child: Some(child), helper: None, ports, tun: false, proxy: plan.proxy.clone(), system_proxy: None, log, path };
         core.wait_serving(Duration::from_secs(10))?;
         if plan.system_proxy {
             let p = &plan.proxy;
@@ -701,7 +738,6 @@ impl Core {
             // The helper has the directory since it started; the files may only be needed now.
             crate::geo::ensure(&config);
             helper.reload(&self.path, &config)?;
-            self.entry = plan.chosen_entry();
             return Ok(());
         }
         self.stop_child();
@@ -711,6 +747,11 @@ impl Core {
         fresh.system_proxy = proxy;
         std::mem::swap(self, &mut fresh);
         Ok(())
+    }
+
+    /// What latency tests use while it runs.
+    pub fn running(&self) -> Running {
+        Running { ping: self.ports.ping, bypass: self.tun.then_some(self.ports.bypass) }
     }
 
     pub fn set_kill_switch(&mut self, on: bool) {
@@ -849,39 +890,60 @@ fn ping_any(port: u16, users: &[&'static str], target: &'static str) -> (Option<
     (others.into_iter().min(), false)
 }
 
-/// A server's round trip, and whether the transport a connection would use first answered.
-pub type Pinged = Result<(&'static str, Option<u32>, bool), String>;
+/// The running core, for latency tests: its `ping-in` measures every server directly (Hysteria2 included); beside a
+/// TUN the throwaway core's first hops leave through its `bypass-in`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Running {
+    pub ping: u16,
+    pub bypass: Option<u16>,
+}
 
-/// Latency test of every server at once, each result sent as it comes. Through the running core's `ping-in` when
-/// there is one (the tunnel keeps working; its sockets already bypass the TUN), else through a throwaway core. `via`
-/// is the cascade entry the servers are reached through, the running core's own when there is one.
-fn ping(servers: Vec<&'static Server>, protocol: Protocol, via: Option<&'static Server>, running: Option<u16>, target: &'static str) -> async_channel::Receiver<Pinged> {
+/// One measured route: its round trip, whether the transport a connection would use first answered, and the running
+/// core's `ping-in` port when that core measured it.
+#[derive(Clone, Copy)]
+pub struct Measured {
+    pub route: Route,
+    pub ms: Option<u32>,
+    pub first: bool,
+    pub by: Option<u16>,
+}
+
+pub type Pinged = Result<Measured, String>;
+
+/// Latency test of every route at once with a real handshake, each result sent as it comes. Connected, the running
+/// core measures the direct ones beside the tunnel (its sockets already bypass the TUN); everything else goes through
+/// a throwaway core.
+fn ping(routes: Vec<Route>, protocol: Protocol, running: Option<Running>, target: &'static str) -> async_channel::Receiver<Pinged> {
     let (tx, rx) = async_channel::unbounded();
     std::thread::spawn(move || {
+        let (served, rest): (Vec<Route>, Vec<Route>) = routes.into_iter().partition(|r| running.is_some() && r.entry.is_none());
         let mut own = None;
-        let port = match running {
-            Some(port) => port,
-            None => match probe_core(&servers, protocol, via) {
-                Ok((child, path, port)) => {
-                    own = Some((child, path));
-                    port
-                }
+        if !rest.is_empty() {
+            match probe_core(&rest, protocol, running.and_then(|r| r.bypass)) {
+                Ok(started) => own = Some(started),
                 Err(e) => {
                     let _ = tx.send_blocking(Err(e));
-                    return;
                 }
-            },
-        };
+            }
+        }
+        let mut jobs: Vec<(u16, Route, bool)> = vec![];
+        if let Some(r) = running {
+            jobs.extend(served.iter().map(|route| (r.ping, *route, true)));
+        }
+        if let Some((_, _, port)) = own.as_ref() {
+            jobs.extend(rest.iter().map(|route| (*port, *route, false)));
+        }
         std::thread::scope(|scope| {
-            for s in &servers {
+            for (port, route, by_running) in jobs {
                 let tx = tx.clone();
                 scope.spawn(move || {
-                    let (ms, first) = ping_any(port, &ping_users(s, protocol, via), target);
-                    tx.send_blocking(Ok((s.id, ms, first)))
+                    let users = ping_users(route, protocol);
+                    let (ms, first) = if users.is_empty() { (None, false) } else { ping_any(port, &users, target) };
+                    tx.send_blocking(Ok(Measured { route, ms, first, by: by_running.then_some(port) }))
                 });
             }
         });
-        if let Some((mut child, path)) = own {
+        if let Some((mut child, path, _)) = own {
             let _ = child.kill();
             let _ = child.wait();
             crate::os::reaped(&child);
@@ -891,16 +953,16 @@ fn ping(servers: Vec<&'static Server>, protocol: Protocol, via: Option<&'static 
     rx
 }
 
-pub fn ping_all(servers: Vec<&'static Server>, protocol: Protocol, via: Option<&'static Server>, running: Option<u16>) -> async_channel::Receiver<Pinged> {
-    ping(servers, protocol, via, running, PROBE_TARGET)
+pub fn measure(routes: Vec<Route>, protocol: Protocol, running: Option<Running>) -> async_channel::Receiver<Pinged> {
+    ping(routes, protocol, running, PROBE_TARGET)
 }
 
-/// A core with only `ping-in` and the servers' outbounds, serving once its port accepts.
-fn probe_core(servers: &[&'static Server], protocol: Protocol, via: Option<&'static Server>) -> Result<(Child, PathBuf, u16), String> {
+/// A core with only `ping-in` and the routes' outbounds, serving once its port accepts.
+fn probe_core(routes: &[Route], protocol: Protocol, bypass: Option<u16>) -> Result<(Child, PathBuf, u16), String> {
     let xray = xray_path().ok_or(t!("xray.error.core_missing"))?;
     let port = free_port();
     let path = crate::store::runtime_dir().join(format!("probe-{port}.json"));
-    write_config(&path, &probe_config(servers, protocol, via, port))?;
+    write_config(&path, &probe_config(routes, protocol, port, bypass))?;
     let mut cmd = Command::new(xray);
     cmd.args(["run", "-c"]).arg(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = crate::os::spawn_core(&mut cmd).map_err(|e| t!("xray.error.cannot_start_latency_test", error = e))?;
@@ -966,8 +1028,8 @@ mod tests {
 
     /// Every result of a latency test, in arrival order.
     fn probe(servers: &[&'static Server], protocol: Protocol) -> Result<Vec<(&'static str, Option<u32>)>, String> {
-        let rx = ping_all(servers.to_vec(), protocol, None, None);
-        std::iter::from_fn(|| rx.recv_blocking().ok()).map(|r| r.map(|(id, ms, _)| (id, ms))).collect()
+        let rx = measure(servers.iter().map(|s| Route::direct(s)).collect(), protocol, None);
+        std::iter::from_fn(|| rx.recv_blocking().ok()).map(|r| r.map(|m| (m.route.exit.id, m.ms))).collect()
     }
 
     fn position(c: &Value, key: &str, value: &str) -> Option<usize> {
@@ -980,7 +1042,7 @@ mod tests {
 
     #[test]
     fn autoroute_sends_lists_through_the_tunnel_and_the_rest_direct() {
-        let c = config(&plan(), Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&plan(), Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         let rules = c["routing"]["rules"].as_array().unwrap();
         assert_eq!(rules.last().unwrap()["outboundTag"], "direct");
         assert_eq!(rule_for(&c, "domain", "domain:blocked.example").unwrap()["outboundTag"], "proxy");
@@ -992,7 +1054,7 @@ mod tests {
 
     #[test]
     fn ping_in_sends_each_user_through_its_own_server_only() {
-        let c = config(&plan(), Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&plan(), Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         let ping = c["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "ping-in").unwrap();
         assert_eq!((ping["port"].as_u64(), ping["listen"].as_str()), (Some(3), Some("127.0.0.1")));
         let users: Vec<_> = ping["settings"]["accounts"].as_array().unwrap().iter().map(|a| a["user"].as_str().unwrap()).collect();
@@ -1001,38 +1063,57 @@ mod tests {
         let to = |user: &str| rule_for(&c, "user", user).map(|r| r["outboundTag"].as_str().unwrap().to_owned());
         assert_eq!(["aa-1-Tls", "aa-1-Hy2", "bb-2-Grpc"].map(to).map(Option::unwrap), ["p-aa-1", "p-aa-1-Hy2", "p-bb-2-Grpc"]);
         let p = plan();
-        assert_eq!(ping_users(p.servers[0], Protocol::Hy2, None), ["aa-1-Hy2", "aa-1-Tls"], "the chosen transport first");
-        assert_eq!(ping_users(p.servers[1], Protocol::Tls, None), ["bb-2-Grpc"]);
+        assert_eq!(ping_users(Route::direct(p.servers[0]), Protocol::Hy2), ["aa-1-Hy2", "aa-1-Tls"], "the chosen transport first");
+        assert_eq!(ping_users(Route::direct(p.servers[1]), Protocol::Tls), ["bb-2-Grpc"]);
         let last_ping = rules.iter().rposition(|r| r["inboundTag"][0] == "ping-in").unwrap();
         assert_eq!(rules[last_ping]["outboundTag"], "block", "an unknown user never leaves through another route");
         assert!(last_ping < position(&c, "ip", "10.0.0.0/8").unwrap(), "before the LAN and default rules");
         assert_eq!(c["observatory"]["subjectSelector"], json!(["proxy"]));
 
         let p = plan();
-        let probe = probe_config(&p.servers, Protocol::Tls, None, 4);
+        let direct: Vec<Route> = p.servers.iter().map(|s| Route::direct(s)).collect();
+        let probe = probe_config(&direct, Protocol::Tls, 4, None);
         assert_eq!(probe["inbounds"][0]["port"], 4);
         assert_eq!(rule_for(&probe, "user", "bb-2-Grpc").unwrap()["outboundTag"], "p-bb-2-Grpc");
         let tags: Vec<_> = probe["outbounds"].as_array().unwrap().iter().map(|o| o["tag"].as_str().unwrap()).collect();
         assert_eq!(tags, ["p-aa-1", "p-aa-1-Hy2", "p-bb-2-Grpc", "block"]);
     }
 
+    /// The running core measures every server directly, a chosen first hop or not; routes through first hops go to a
+    /// throwaway core, whose hops leave through the running core's `bypass-in` beside a TUN.
     #[test]
-    fn ping_goes_through_the_chosen_entry() {
+    fn routes_through_a_first_hop_are_measured_by_a_throwaway_core() {
         let mut p = plan();
-        p.entry = Some(p.servers[1]);
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let (a, b) = (p.servers[0], p.servers[1]);
+        p.entry = Some(b);
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         let to = |user: &str| rule_for(&c, "user", user).map(|r| r["outboundTag"].as_str().unwrap().to_owned());
-        assert_eq!(to("aa-1-Tls").as_deref(), Some("c-bb-2-aa-1"), "the exit behind the entry");
-        assert_eq!(to("bb-2-Grpc").as_deref(), Some("p-bb-2-Grpc"), "the entry itself directly");
-        assert_eq!(to("aa-1-Hy2"), None, "no UDP-only transport behind a hop");
-        let outs = c["outbounds"].as_array().unwrap();
-        let chained = outs.iter().find(|o| o["tag"] == "c-bb-2-aa-1").unwrap();
-        assert_eq!(chained["streamSettings"]["sockopt"]["dialerProxy"], "h-bb-2-Grpc");
-        assert_eq!(ping_users(p.servers[0], Protocol::Hy2, p.entry), ["aa-1-Tls"]);
-        assert_eq!(ping_users(p.servers[1], Protocol::Tls, p.entry), ["bb-2-Grpc"]);
+        assert_eq!((to("aa-1-Tls").as_deref(), to("aa-1-Hy2").as_deref()), (Some("p-aa-1"), Some("p-aa-1-Hy2")), "straight to the server");
+        assert!(c["inbounds"].as_array().unwrap().iter().all(|i| i["tag"] != "bypass-in"), "no bypass without a TUN");
 
-        let probe = probe_config(&p.servers, Protocol::Tls, p.entry, 4);
-        assert_eq!(rule_for(&probe, "user", "aa-1-Tls").unwrap()["outboundTag"], "c-bb-2-aa-1");
+        let through = Route::through(b, a);
+        assert_eq!(ping_users(through, Protocol::Hy2), ["bb-2>aa-1-Hy2", "bb-2>aa-1-Tls"], "Hysteria2 runs inside the hop");
+        let hy2_only = node("hy-3", &[Protocol::Hy2]);
+        assert!(ping_users(Route::through(hy2_only, a), Protocol::Tls).is_empty(), "Hysteria2 cannot carry a hop");
+        let probe = probe_config(&[through, Route::direct(b)], Protocol::Tls, 4, None);
+        let rule = |user: &str| rule_for(&probe, "user", user).unwrap()["outboundTag"].as_str().unwrap().to_owned();
+        assert_eq!((rule("bb-2>aa-1-Tls"), rule("bb-2>aa-1-Hy2"), rule("bb-2-Grpc")), ("c-bb-2-aa-1".into(), "c-bb-2-aa-1-Hy2".into(), "p-bb-2-Grpc".into()));
+        let out = |c: &Value, tag: &str| c["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == tag).cloned().unwrap();
+        assert_eq!(out(&probe, "c-bb-2-aa-1-Hy2")["streamSettings"]["sockopt"]["dialerProxy"], "h-bb-2-Grpc");
+
+        let probe = probe_config(&[through, Route::direct(b)], Protocol::Tls, 4, Some(9));
+        assert_eq!(out(&probe, "h-bb-2-Grpc")["streamSettings"]["sockopt"]["dialerProxy"], "bypass", "the hop leaves past the TUN");
+        assert_eq!(out(&probe, "p-bb-2-Grpc")["streamSettings"]["sockopt"]["dialerProxy"], "bypass");
+        assert_eq!(out(&probe, "c-bb-2-aa-1")["streamSettings"]["sockopt"]["dialerProxy"], "h-bb-2-Grpc", "the exit stays inside its hop");
+        let bypass = out(&probe, "bypass");
+        assert_eq!((bypass["protocol"].as_str(), bypass["settings"]["servers"][0]["port"].as_u64()), (Some("socks"), Some(9)));
+
+        p.tun = true;
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
+        let inbound = c["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "bypass-in").unwrap().clone();
+        assert_eq!((inbound["listen"].as_str(), inbound["port"].as_u64(), inbound["settings"]["auth"].as_str()), (Some("127.0.0.1"), Some(4), Some("password")));
+        assert_eq!(inbound["settings"]["accounts"][0]["pass"], bypass["settings"]["servers"][0]["users"][0]["pass"], "the same secret on both sides");
+        assert_eq!(rule_for(&c, "inboundTag", "bypass-in").unwrap()["outboundTag"], "direct");
     }
 
     #[test]
@@ -1091,8 +1172,14 @@ mod tests {
         (child, port, addr)
     }
 
-    fn results(rx: async_channel::Receiver<Pinged>) -> HashMap<&'static str, Option<u32>> {
-        std::iter::from_fn(|| rx.recv_blocking().ok()).map(|r| r.map(|(id, ms, _)| (id, ms)).unwrap()).collect()
+    /// Results by route: `exit`, or `entry>exit` through a first hop.
+    fn results(rx: async_channel::Receiver<Pinged>) -> HashMap<String, Option<u32>> {
+        let name = |r: Route| r.entry.map_or(r.exit.id.to_owned(), |e| format!("{}>{}", e.id, r.exit.id));
+        std::iter::from_fn(|| rx.recv_blocking().ok()).map(|r| r.map(|m| (name(m.route), m.ms)).unwrap()).collect()
+    }
+
+    fn direct(servers: &[&'static Server]) -> Vec<Route> {
+        servers.iter().map(|s| Route::direct(s)).collect()
     }
 
     /// Real handshakes with a local server: disconnected through a throwaway core, connected through the running one.
@@ -1104,16 +1191,34 @@ mod tests {
         let other = local("other-3", port);
         let dead = local("other-3", free_port()).variants[0].1.clone();
         let other: &'static Server = Box::leak(Box::new(Server { variants: vec![(Protocol::Tls, dead), (Protocol::Grpc, other.variants[0].1.clone())], ..other.clone() }));
-        let got = results(ping(vec![up, down, other], Protocol::Tls, None, None, target));
+        let got = results(ping(direct(&[up, down, other]), Protocol::Tls, None, target));
         assert!(got["up-1"].is_some_and(|ms| ms < 5000), "{got:?}");
         assert_eq!(got["down-2"], None, "a dead server is a timeout, not another route");
         assert!(got["other-3"].is_some(), "another transport answers for a blocked one: {got:?}");
-        // With an entry chosen, servers are measured behind it: a live entry answers, a dead one makes them time out.
+        // Through a first hop the exit's tunnel runs inside the hop's: a live hop answers, a dead one times out.
         let (live, dead) = (local("entry-4", port), local("entry-5", free_port()));
-        let got = results(ping(vec![up, live], Protocol::Tls, Some(live), None, target));
-        assert!(got["up-1"].is_some() && got["entry-4"].is_some(), "{got:?}");
-        let got = results(ping(vec![up, dead], Protocol::Tls, Some(dead), None, target));
-        assert_eq!((got["up-1"], got["entry-5"]), (None, None), "behind a dead entry: {got:?}");
+        let got = results(ping(vec![Route::through(live, up), Route::direct(live)], Protocol::Tls, None, target));
+        assert!(got["entry-4>up-1"].is_some() && got["entry-4"].is_some(), "{got:?}");
+        let got = results(ping(vec![Route::through(dead, up), Route::through(live, down)], Protocol::Tls, None, target));
+        assert_eq!((got["entry-5>up-1"], got["entry-4>down-2"]), (None, None), "a dead hop, a dead exit: {got:?}");
+        // Beside a TUN the hop leaves through the running core's bypass listener (SOCKS with its password).
+        let bypass = free_port();
+        let account = json!({"user": "bypass", "pass": bypass_pass()});
+        let inbound = json!({"tag": "bypass-in", "listen": "127.0.0.1", "port": bypass, "protocol": "socks", "settings": {"auth": "password", "accounts": [account], "udp": true}});
+        let freedom = json!({"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}});
+        let path = std::env::temp_dir().join(format!("hitori-bypass-{bypass}.json"));
+        crate::store::write(&path, &serde_json::to_vec(&json!({"log": {"loglevel": "error"}, "inbounds": [inbound], "outbounds": [freedom]})).unwrap(), true).unwrap();
+        let _running = Fixture(Command::new(&xray).args(["run", "-c"]).arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let start = Instant::now();
+        while TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], bypass))).is_err() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&path);
+        let beside = |port| Some(Running { ping: free_port(), bypass: Some(port) });
+        let got = results(ping(vec![Route::through(live, up)], Protocol::Tls, beside(bypass), target));
+        assert!(got["entry-4>up-1"].is_some(), "hop through the bypass: {got:?}");
+        let got = results(ping(vec![Route::through(live, up)], Protocol::Tls, beside(free_port()), target));
+        assert_eq!(got["entry-4>up-1"], None, "it really goes through the bypass");
         assert!(!std::fs::read_dir(crate::store::runtime_dir()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("probe-")), "throwaway config removed");
 
         let socks = LocalProxy::default().socks;
@@ -1129,8 +1234,13 @@ mod tests {
             ureq::AgentBuilder::new().proxy(proxy).timeout(Duration::from_secs(5)).build().get(&format!("http://{target}/")).call().map(|r| r.status())
         };
         assert_eq!(through(&core).ok(), Some(204));
-        let got = results(ping(vec![up, down], Protocol::Tls, None, Some(core.ports.ping), target));
+        let rx = ping(direct(&[up, down]), Protocol::Tls, Some(core.running()), target);
+        let by: Vec<_> = std::iter::from_fn(|| rx.recv_blocking().ok()).map(|r| r.unwrap()).collect();
+        assert!(by.iter().all(|m| m.by == Some(core.ports.ping)), "direct routes through the running core");
+        let got: HashMap<_, _> = by.iter().map(|m| (m.route.exit.id, m.ms)).collect();
         assert!(got["up-1"].is_some() && got["down-2"].is_none(), "{got:?}");
+        let got = results(ping(vec![Route::through(live, up)], Protocol::Tls, Some(core.running()), target));
+        assert!(got["entry-4>up-1"].is_some(), "connected without a TUN, chained routes go straight out: {got:?}");
         assert_eq!(ping_one(core.ports.ping, "nobody", target), None, "unknown users are refused");
         assert!(core.alive());
         assert_eq!(through(&core).ok(), Some(204), "the tunnel still works after the test");
@@ -1179,7 +1289,7 @@ mod tests {
         let (_hmc, outbound) = hmc_fixture(&xray);
         let dead = local("de-2", free_port()).variants[0].1.clone();
         let de: &'static Server = Box::leak(Box::new(Server { id: "de-2", country: "X", code: "XX", city: "", ip: "", lat: 0., lon: 0., variants: vec![(Protocol::Tls, dead), (Protocol::Hmc, outbound)], node: "", entries: vec![] }));
-        let got = results(ping(vec![de], Protocol::Hmc, None, None, target));
+        let got = results(ping(direct(&[de]), Protocol::Hmc, None, target));
         assert!(got["de-2"].is_some_and(|ms| ms < 5000), "HMC handshake answers: {got:?}");
 
         let socks = LocalProxy::default().socks;
@@ -1204,14 +1314,14 @@ mod tests {
     #[test]
     fn local_proxy_listens_where_and_on_the_ports_chosen() {
         let inbound = |c: &Value, tag: &str| c["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == tag).cloned().unwrap();
-        let c = config(&plan(), Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&plan(), Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         let (socks, http) = (inbound(&c, "socks"), inbound(&c, "http"));
         assert_eq!((socks["listen"].as_str(), socks["port"].as_u64()), (Some("127.0.0.1"), Some(10808)));
         assert_eq!((http["listen"].as_str(), http["port"].as_u64()), (Some("127.0.0.1"), Some(10809)));
 
         let mut p = plan();
         p.proxy = LocalProxy { listen: "192.168.0.10".into(), socks: 1080, http: 8080 };
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         let (socks, http) = (inbound(&c, "socks"), inbound(&c, "http"));
         assert_eq!((socks["listen"].as_str(), socks["port"].as_u64()), (Some("192.168.0.10"), Some(1080)));
         assert_eq!((http["listen"].as_str(), http["port"].as_u64()), (Some("192.168.0.10"), Some(8080)));
@@ -1219,17 +1329,17 @@ mod tests {
         assert_eq!(p.proxy.host(), "192.168.0.10");
 
         p.proxy.listen = "0.0.0.0".into();
-        assert_eq!(inbound(&config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap(), "socks")["listen"], "0.0.0.0");
+        assert_eq!(inbound(&config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap(), "socks")["listen"], "0.0.0.0");
         assert_eq!(p.proxy.host(), "127.0.0.1", "the system proxy uses loopback");
 
         p.proxy.http = 1080;
-        assert!(config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap_err().contains("different ports"));
+        assert!(config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap_err().contains("different ports"));
         p.proxy = LocalProxy { socks: 0, ..LocalProxy::default() };
-        assert!(config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).is_err());
+        assert!(config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).is_err());
         p.proxy = LocalProxy { listen: "lan".into(), ..LocalProxy::default() };
-        assert!(config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).is_err());
+        assert!(config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).is_err());
         p.tun = true;
-        assert!(config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).is_ok(), "TUN mode has no proxy listeners");
+        assert!(config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).is_ok(), "TUN mode has no proxy listeners");
     }
 
     #[test]
@@ -1237,7 +1347,7 @@ mod tests {
         let with = |dns: Dns| {
             let mut p = plan();
             p.dns = dns;
-            config(&p, Ports { probe: 1, metrics: 2, ping: 3 })
+            config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 })
         };
         let route = |c: &Value| rule_for(c, "inboundTag", "dns-internal").unwrap()["outboundTag"].clone();
         let outbound = |c: &Value, tag: &str| c["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == tag).cloned();
@@ -1278,7 +1388,7 @@ mod tests {
 
         let mut p = plan();
         (p.tun, p.dns) = (true, Dns { mode: DnsMode::Https, https: "https://9.9.9.9/dns-query".into(), ..Dns::default() });
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         assert_eq!(c["routing"]["rules"][0]["outboundTag"], "dns-out", "the system's queries still go to the core");
         let tun = c["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tun").unwrap();
         if cfg!(not(target_os = "linux")) {
@@ -1302,7 +1412,7 @@ mod tests {
                 let mut p = plan();
                 (p.exit, p.servers, p.tun, p.dns) = (server, vec![server], tun, dns.clone());
                 let path = std::env::temp_dir().join(format!("hitori-dns-{}-{i}-{tun}.json", std::process::id()));
-                crate::store::write(&path, &serde_json::to_vec(&config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap()).unwrap(), true).unwrap();
+                crate::store::write(&path, &serde_json::to_vec(&config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap()).unwrap(), true).unwrap();
                 let out = Command::new(&xray).args(["run", "-test", "-c"]).arg(&path).output().unwrap();
                 std::fs::remove_file(&path).unwrap();
                 assert!(out.status.success(), "{dns:?} tun={tun}: {}", String::from_utf8_lossy(&out.stdout));
@@ -1312,11 +1422,11 @@ mod tests {
 
     #[test]
     fn default_route_decides_the_catch_all() {
-        let last = |p: &Plan| config(p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap()["routing"]["rules"].as_array().unwrap().last().unwrap()["outboundTag"].clone();
+        let last = |p: &Plan| config(p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap()["routing"]["rules"].as_array().unwrap().last().unwrap()["outboundTag"].clone();
         for (mode, out) in [(RuleMode::Vpn, "proxy"), (RuleMode::Direct, "direct"), (RuleMode::Block, "block")] {
             let mut p = plan();
             p.default_route = mode;
-            let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+            let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
             assert_eq!(last(&p), out, "{mode:?}");
             assert!(rule_for(&c, "domain", "domain:blocked.example").is_none(), "{mode:?}: lists only for Auto");
             assert_eq!(rule_for(&c, "protocol", "bittorrent").is_some(), mode != RuleMode::Block, "{mode:?}: provider rules");
@@ -1329,7 +1439,7 @@ mod tests {
         let mut p = plan();
         p.default_route = RuleMode::Vpn;
         p.apps = vec![("steam", AppRule::mode(RuleMode::Auto))];
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         let rules = c["routing"]["rules"].as_array().unwrap();
         let listed = rules.iter().position(|r| r["process"].as_array().is_some_and(|v| v.iter().any(|x| x == "steam")) && r["domain"].is_array()).unwrap();
         assert_eq!(rules[listed]["outboundTag"], "proxy");
@@ -1337,14 +1447,14 @@ mod tests {
         assert_eq!(rules[rest]["outboundTag"], "direct");
         assert!(listed < rest);
         p.default_route = RuleMode::Auto;
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         assert!(rule_for(&c, "process", "steam").is_none(), "follows the Auto default without rules");
     }
 
-    /// A planned cascade keeps the chosen transport to the first hop: an exit without it is chained behind the hop
-    /// (even where the hop's node relays it), one with it is relayed in one tunnel. Latency tests stay direct.
+    /// A planned cascade: the exit's tunnel runs inside the first hop's over the chosen transport, whatever the
+    /// backend's nodes relay. Latency tests stay direct.
     #[test]
-    fn planned_cascade_keeps_the_transport() {
+    fn planned_cascade_is_chained_by_the_app() {
         let mut p = plan();
         let ee: &'static Server = Box::leak(Box::new(Server { node: "EE-1", ..node("ee-1", &[Protocol::Hmc, Protocol::Tls]).clone() }));
         let entry = |proto| crate::data::Entry { protocol: Some(proto), node: "EE-1", address: "ee".into(), port: 443, sni: "via.example".into(), target: String::new(), rtt: Some(Some(9)) };
@@ -1354,44 +1464,34 @@ mod tests {
         p.cascades = HashMap::from([("de-2", ee), ("us-4", ee)]);
         p.sites = vec![("video.example", AppRule { exit: Some("us-4"), ..AppRule::mode(RuleMode::Vpn) })];
         assert_eq!(p.cascade_entry().map(|e| e.id), Some("ee-1"));
-        assert!(p.chosen_entry().is_none());
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         let outs = c["outbounds"].as_array().unwrap();
         let tag = |t: &str| outs.iter().find(|o| o["tag"] == t).cloned();
         assert_eq!(tag("proxy").unwrap()["streamSettings"]["sockopt"]["dialerProxy"], "entry", "TLS-only exit behind an HMC hop");
         assert_eq!(tag("entry").unwrap()["streamSettings"]["finalmask"]["tcp"][0]["type"], "hmc");
         let site = rule_for(&c, "domain", "domain:video.example").unwrap()["outboundTag"].as_str().unwrap().to_owned();
         assert_eq!(site, "c-ee-1-us-4");
-        let relayed = tag(&site).unwrap();
-        assert_eq!((relayed["settings"]["address"].as_str(), relayed["streamSettings"]["sockopt"]["dialerProxy"].as_str()), (Some("ee"), None), "HMC exit relayed in one HMC tunnel");
+        let chained = tag(&site).unwrap();
+        assert_eq!(chained["streamSettings"]["sockopt"]["dialerProxy"], "h-ee-1", "chained even where EE-1 relays US-4");
+        assert!(chained["settings"]["address"].is_null(), "the exit is dialled as published");
         assert_eq!(rule_for(&c, "user", "de-2-Tls").unwrap()["outboundTag"], "p-de-2-Tls", "measured directly, not through the cascade");
     }
 
-    /// When the backend lists the entry node for the exit, the cascade is one tunnel dialled at the entry.
+    /// A first hop chosen by hand carries any exit, a Hysteria2 one included (UDP inside the hop's tunnel).
     #[test]
-    fn server_side_cascade_is_one_hop() {
+    fn hysteria2_exit_inside_a_hop() {
         let mut p = plan();
-        let mut fr = Server { node: "FR-10", ..p.exit.clone() };
-        fr.variants[0].1 = json!({"protocol": "vless", "settings": {"vnext": [{"address": "fr", "port": 443}]},
-            "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "fr.example"}}});
-        let plain: &'static Server = Box::leak(Box::new(fr.clone()));
-        fr.entries = vec![crate::data::Entry { protocol: Some(Protocol::Tls), node: "EE-3", address: "ee".into(), port: 443, sni: "fr-via.example".into(), target: String::new(), rtt: None }];
-        let fr: &'static Server = Box::leak(Box::new(fr));
-        let ee: &'static Server = Box::leak(Box::new(Server { node: "EE-3", ..p.servers[1].clone() }));
-        (p.exit, p.entry, p.servers) = (fr, Some(ee), vec![fr, ee]);
-        p.sites = vec![("video.example", AppRule { exit: Some(fr.id), ..AppRule::mode(RuleMode::Vpn) })];
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let ru = node("ru-5", &[Protocol::Hy2]);
+        let ee = node("ee-6", &[Protocol::Hmc, Protocol::Hy2]);
+        (p.exit, p.entry, p.servers, p.protocol) = (ru, Some(ee), vec![ru, ee], Protocol::Hy2);
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         let outs = c["outbounds"].as_array().unwrap();
-        let proxy = outs.iter().find(|o| o["tag"] == "proxy").unwrap();
-        assert_eq!(proxy["settings"]["vnext"][0]["address"], "ee");
-        assert_eq!(proxy["streamSettings"]["realitySettings"]["serverName"], "fr-via.example");
-        assert!(proxy["streamSettings"]["sockopt"]["dialerProxy"].is_null());
-        assert!(outs.iter().all(|o| o["tag"] != "entry"), "no second tunnel");
-        // Without a listed entry the old chained cascade stays.
-        (p.exit, p.servers) = (plain, vec![plain, ee]);
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
-        let proxy = c["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "proxy").unwrap().clone();
-        assert_eq!(proxy["streamSettings"]["sockopt"]["dialerProxy"], "entry");
+        let tag = |t: &str| outs.iter().find(|o| o["tag"] == t).cloned().unwrap();
+        assert_eq!((tag("proxy")["protocol"].as_str(), tag("proxy")["streamSettings"]["sockopt"]["dialerProxy"].as_str()), (Some("hysteria"), Some("entry")));
+        assert_eq!(tag("entry")["streamSettings"]["finalmask"]["tcp"][0]["type"], "hmc", "under Hysteria2 the hop goes over another transport");
+        p.entry = Some(ru);
+        p.exit = ee;
+        assert_eq!(config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap_err(), t!("xray.error.first_no_transport"), "a Hysteria2-only first hop");
     }
 
     #[test]
@@ -1405,7 +1505,7 @@ mod tests {
             ("qbittorrent", AppRule::mode(RuleMode::Block)),
             ("helium", AppRule { exit: Some("bb-2"), ..AppRule::mode(RuleMode::Vpn) }),
         ];
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         let outs = c["outbounds"].as_array().unwrap();
         let proxy = outs.iter().find(|o| o["tag"] == "proxy").unwrap();
         assert_eq!(proxy["streamSettings"]["sockopt"]["dialerProxy"], "entry");
@@ -1424,7 +1524,7 @@ mod tests {
     fn system_wide_marks_every_socket_and_hijacks_dns() {
         let mut p = plan();
         p.tun = true;
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         for o in c["outbounds"].as_array().unwrap() {
             let mark = &o["streamSettings"]["sockopt"]["mark"];
             if o["tag"] == "block" { assert!(mark.is_null()) } else { assert_eq!(mark, MARK) }
@@ -1433,7 +1533,7 @@ mod tests {
         assert!(c["inbounds"].as_array().unwrap().iter().any(|i| i["protocol"] == "tun" && i["settings"]["name"] == TUN_NAME));
         assert!(!c["inbounds"].as_array().unwrap().iter().any(|i| i["port"] == LocalProxy::default().socks));
         p.proxy.listen = "192.168.1.248".into();
-        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3 }).unwrap();
+        let c = config(&p, Ports { probe: 1, metrics: 2, ping: 3, bypass: 4 }).unwrap();
         let socks = c["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "socks").expect("LAN listeners stay up in TUN mode");
         assert_eq!(socks["listen"], "192.168.1.248");
     }
@@ -1494,7 +1594,7 @@ mod tests {
             let mut p = plan.clone();
             (p.tun, p.entry, p.default_route, p.protocol) = (tun, entry, route, proto);
             let path = std::env::temp_dir().join(format!("hitori-test-{}.json", std::process::id()));
-            let c = config(&p, Ports { probe: free_port(), metrics: free_port(), ping: free_port() }).unwrap();
+            let c = config(&p, Ports { probe: free_port(), metrics: free_port(), ping: free_port(), bypass: free_port() }).unwrap();
             crate::store::write(&path, &serde_json::to_vec(&c).unwrap(), true).unwrap();
             let out = Command::new(&xray).args(["run", "-test", "-c"]).arg(&path).env("XRAY_LOCATION_ASSET", crate::geo::ensure(&c)).output().unwrap();
             std::fs::remove_file(&path).unwrap();
@@ -1624,4 +1724,3 @@ mod tests {
         assert_eq!(loc(3), before, "direct after the helper ends");
     }
 }
-

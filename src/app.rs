@@ -586,7 +586,7 @@ impl Hitori {
         }
     }
 
-    /// Servers without the transport disappear from the lists, so the exit and first hop move to ones that have it.
+    /// A first hop that cannot carry the exit over the new transport is dropped; the exit stays.
     pub fn set_protocol(&mut self, p: Protocol, cx: &mut Context<Self>) {
         self.s.protocol = p;
         self.with_vpn(cx, |v, _| v.keep_shown());
@@ -692,6 +692,10 @@ impl Hitori {
             input.restart_blink(cx);
         });
         window.focus(&self.search.read(cx).focus_handle(cx));
+        // The first hop list shows whole routes to the exit: measured when it opens.
+        if mode == Mode::Entry {
+            self.with_vpn(cx, |v, cx| v.measure_hops(false, cx));
+        }
         cx.notify();
     }
 

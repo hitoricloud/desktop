@@ -335,10 +335,9 @@ mod tests {
                "outbounds": [outbound, {"tag": "direct", "protocol": "freedom"}]})
     }
 
-    /// France through Estonia: one server per exit; the entry is how the app dials, one tunnel when the backend
-    /// lists the entry, two (chained) otherwise.
+    /// France through Estonia: one server per exit and the nodes that measured it; the app chains the tunnels itself.
     #[test]
-    fn server_side_cascade_entries() {
+    fn cascade_entries() {
         let fr = json!({"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "185.253.54.133", "port": 443, "users": [{"id": "u"}]}]},
             "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "instance-100.prismix.cc", "publicKey": "k"}}});
         let ee = json!({"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "217.60.100.139", "port": 443, "users": [{"id": "u"}]}]},
@@ -352,32 +351,24 @@ mod tests {
         lv_c["meta"] = json!({"hitori": {"node": "LV-1", "entries": []}});
         let sub = parse(&serde_json::to_vec(&json!([fr_c, ee_c, lv_c])).unwrap()).unwrap();
         assert_eq!(sub.servers.iter().map(|s| (s.id, s.node)).collect::<Vec<_>>(), [("fr-10", "FR-10"), ("ee-3", "EE-3"), ("lv-1", "LV-1")]);
-        let (fr, ee, lv) = (Box::leak(Box::new(sub.servers[0].clone())), &sub.servers[1], &sub.servers[2]);
-        let relayed = fr.relayed(ee, Protocol::Tls).expect("EE-3 carries FR-10");
-        assert_eq!(relayed["settings"]["vnext"][0]["address"], "217.60.100.139");
-        assert_eq!(relayed["settings"]["vnext"][0]["port"], 443);
-        assert_eq!(relayed["streamSettings"]["realitySettings"]["serverName"], "spare.example");
-        assert_eq!(relayed["streamSettings"]["realitySettings"]["publicKey"], "k");
-        assert!(fr.relayed(lv, Protocol::Tls).is_none(), "LV-1 is not an entry for FR-10");
+        let fr = &sub.servers[0];
+        let e = &fr.entries[0];
+        assert_eq!((e.protocol, e.node, e.address.as_str(), e.port, e.sni.as_str()), (Some(Protocol::Tls), "EE-3", "217.60.100.139", 443, "spare.example"));
+        assert_eq!(fr.variant(Protocol::Tls).unwrap().1["settings"]["vnext"][0]["address"], "185.253.54.133", "the exit is dialled as published");
+        assert!(sub.servers[1].carries(Protocol::Tls) && sub.servers[2].carries(Protocol::Hy2), "any server with a TCP transport is a first hop");
     }
 
-    /// HMC through an entry: the entry picks the exit by the handshake host, so the hostname changes, not the SNI.
+    /// An HMC entry is listed under its own transport.
     #[test]
-    fn hmc_cascade_sets_the_handshake_host() {
+    fn hmc_cascade_entries() {
         let hmc = |address: &str, name: &str| json!({"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": address, "port": 25565, "users": [{"id": "u"}]}]},
             "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost"},
                 "finalmask": {"tcp": [{"type": "hmc", "settings": {"hostname": name, "password": "p"}}]}}});
         let mut fr_c = host("🇫🇷 Франция #10 - HMC", hmc("185.253.54.133", "play.pika-network.net"));
         fr_c["meta"] = json!({"hitori": {"node": "FR-10", "entries": [{"node": "UA-1", "address": "95.135.228.26", "port": 25577, "sni": "play.pika-network.net"}]}});
-        let mut ua_c = host("🇺🇦 Украина #1 - HMC", hmc("95.135.228.26", "mc.hypixel.net"));
-        ua_c["meta"] = json!({"hitori": {"node": "UA-1", "entries": []}});
-        let sub = parse(&serde_json::to_vec(&json!([fr_c, ua_c])).unwrap()).unwrap();
-        let (fr, ua) = (&sub.servers[0], &sub.servers[1]);
-        let relayed = fr.relayed(ua, Protocol::Hmc).expect("UA-1 carries FR-10 over HMC");
-        assert_eq!(relayed["settings"]["vnext"][0]["address"], "95.135.228.26");
-        assert_eq!(relayed["settings"]["vnext"][0]["port"], 25577);
-        assert_eq!(relayed["streamSettings"]["finalmask"]["tcp"][0]["settings"]["hostname"], "play.pika-network.net");
-        assert_eq!(relayed["streamSettings"]["tlsSettings"]["serverName"], "localhost");
+        let sub = parse(&serde_json::to_vec(&json!([fr_c])).unwrap()).unwrap();
+        let e = &sub.servers[0].entries[0];
+        assert_eq!((e.protocol, e.node, e.port), (Some(Protocol::Hmc), "UA-1", 25577));
     }
 
     /// What the nodes measured comes with every config, also ones over a transport the app does not use.

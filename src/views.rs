@@ -9,7 +9,7 @@ use crate::score::has_words;
 use crate::fx::{Fx, fx};
 use crate::theme::{Theme, color};
 use crate::ui::{
-    LG, MD, SM, Size, Tw, Variant, XL, avatar, button, button_icon, flag, icon, menu, menu_item, menu_label, menu_separator, meter,
+    LG, MD, SM, Size, Tw, Variant, XL, avatar, badge_secondary, button, button_icon, flag, icon, menu, menu_item, menu_label, menu_separator, meter,
     pulse, spinner, tip,
 };
 
@@ -1102,11 +1102,12 @@ impl Hitori {
     /// Exit (what websites see) and an optional server traffic passes through first; both open the palette.
     pub fn route_field(&self, on_card: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme(cx);
+        let p = self.s.protocol;
         let exit = server(self.s.server_id);
         let label = match self.s.conn {
             Conn::On => t!("views.field.connected_to"),
             Conn::Connecting => t!("views.field.connecting_to"),
-            Conn::Off if exit.id == data::fastest(self.s.protocol).id && self.s.entry_id.is_none() => t!("views.field.fastest"),
+            Conn::Off if exit.id == data::fastest().id && self.s.entry_id.is_none() => t!("views.field.fastest"),
             Conn::Off => t!("tray.location"),
         };
         let exit_btn = self
@@ -1124,6 +1125,7 @@ impl Hitori {
                     .child(div().truncate().base().semibold().child(exit.country))
                     .child(div().truncate().xs().text_color(t.muted_fg).child(exit.city)),
             )
+            .children(exit.variant(p).map(|(q, _)| badge_secondary(q.label(), &t)))
             .child(icon("chevron-down", 16., t.muted_fg));
         let second = match self.s.entry_id {
             Some(e) => {
@@ -1149,7 +1151,8 @@ impl Hitori {
                                     .sm()
                                     .child(entry.country)
                                     .child(div().text_color(t.muted_fg).child(format!(" · {}", entry.city))),
-                            ),
+                            )
+                            .children(entry.hop(p).map(|(q, _)| badge_secondary(q.label(), &t))),
                     )
                     .child(
                         button("go-direct", Variant::Ghost, Size::Icon, true, &t)
@@ -1166,10 +1169,11 @@ impl Hitori {
                     .h(px(40.))
                     .sm()
                     .rest(warn.opacity(0.07))
-                    .tooltip(tip(t!("views.servers.cascade", protocol = self.s.protocol.label(), via = format!("{} {}", c.via.country, c.via.tag())), &t))
+                    .tooltip(tip(t!("views.servers.cascade", protocol = p.label(), via = format!("{} {}", c.via.country, c.via.tag())), &t))
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(Mode::Entry, window, cx)))
                     .child(icon("triangle-alert", 16., warn))
                     .child(div().flex_1().min_w_0().truncate().text_color(warn).child(t!("views.field.auto_entry", via = format!("{} · {}", c.via.country, c.via.tag()))))
+                    .children(c.via.hop(p).map(|(q, _)| badge_secondary(q.label(), &t)))
                     .into_any_element()
             }
             None => {
@@ -1273,7 +1277,7 @@ impl Hitori {
     /// Every server with the chosen transport; clicking one connects there. The header runs the latency test and sorts by its results.
     fn server_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme(cx);
-        let mut servers = data::offered(self.s.protocol);
+        let mut servers = data::servers();
         if self.sort_ping {
             data::by_latency(&mut servers);
         }
@@ -1358,6 +1362,13 @@ impl Hitori {
                     .child(test),
             )
             .child(
+                // What the numbers on the right are.
+                div().flex_none().px(px(16.)).pb(px(4.)).truncate().xs().text_color(t.muted_fg).child(match self.s.entry_id.filter(|e| *e != self.s.server_id) {
+                    Some(e) => t!("views.servers.latency_via", via = format!("{} {}", server(e).country, server(e).tag())),
+                    None => t!("views.servers.latency_direct").into(),
+                }),
+            )
+            .child(
                 div()
                     .id("servers")
                     .flex_1()
@@ -1428,15 +1439,13 @@ impl Hitori {
         fx(id, rest, Some(hover)).flex_none().flex().items_center().gap(px(12.)).px(px(8.)).rounded(px(MD)).cursor_pointer()
     }
 
-    /// The last test's latency to a server (estimated through its cascade, "≈"), or a spinner while it is measured or
-    /// being connected to.
+    /// The last test's latency of the route to a server (through the chosen first hop or its automatic cascade), or a
+    /// spinner while it is measured or being connected to.
     fn latency_el(&self, id: &'static str, connecting: bool, spin: String, t: &Theme) -> AnyElement {
         if connecting || self.s.pending.contains(&id) {
             return spinner(SharedString::from(spin), 14., t.muted_fg).into_any_element();
         }
-        let approx = data::cascade(id).is_some();
         let text = match data::latency(id) {
-            Some(ms) if approx => t!("views.servers.approx", ms = ms),
             Some(ms) => format!("{ms} ms"),
             None if data::timed_out(id) => t!("views.servers.offline").into(),
             None => "—".into(),
@@ -1475,6 +1484,7 @@ impl Hitori {
             .h(px(40.))
             .child(self.load_el(id, &t))
             .child(div().flex_1().min_w_0().truncate().sm().text_color(fg).child(s.tag()))
+            .when_some(own_transport(s, self.s.protocol), |d, q| d.child(div().xs().text_color(t.muted_fg).child(q)))
             .when_some(cascade, |d, c| d.child(self.cascade_el(id, c, &t)))
             .when(self.s.entry_id == Some(id), |d| d.child(div().xs().text_color(t.muted_fg).child(t!("views.via"))))
             .when(live, |d| d.child(div().size(px(6.)).rounded_full().bg(t.primary)))
@@ -1490,7 +1500,7 @@ impl Hitori {
         let open = self.open_countries.contains(&code);
         let current = list.iter().find(|s| s.id == self.s.server_id).filter(|_| !open);
         let live = current.is_some() && self.s.conn == Conn::On;
-        let shown = current.map_or_else(|| data::best_in(code, self.s.protocol), |s| s.id);
+        let shown = current.map_or_else(|| data::best_in(code), |s| s.id);
         let latency = self.latency_el(shown, current.is_some() && self.s.conn == Conn::Connecting, format!("country-spin-{code}"), &t);
         // The country's best server is reached through a cascade only when no other one is reached directly.
         let cascade = data::cascade(shown);
@@ -1528,7 +1538,7 @@ impl Hitori {
                     })),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                let best = data::best_in(code, this.s.protocol);
+                let best = data::best_in(code);
                 this.go(best, window, cx);
             }))
     }
@@ -1582,4 +1592,9 @@ impl Hitori {
     pub fn renews(&self) -> String {
         self.s.account.as_ref().and_then(|a| a.expires.clone()).map(|d| t!("views.account.renews", date = d)).unwrap_or_default()
     }
+}
+
+/// A server without the chosen transport connects over its own: which one, unless an automatic cascade takes it.
+fn own_transport(s: &data::Server, p: data::Protocol) -> Option<&'static str> {
+    (!s.has(p) && data::cascade(s.id).is_none()).then(|| s.variant(p).map(|(q, _)| q.label())).flatten()
 }

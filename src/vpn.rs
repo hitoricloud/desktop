@@ -17,7 +17,7 @@ use crate::region::{self, Location};
 use crate::store::{self, Login, Rule, Settings};
 use crate::sub;
 use crate::suggest::Tracker;
-use crate::xray::{self, Core, Dns, LocalProxy, Plan};
+use crate::xray::{self, Core, Dns, LocalProxy, Plan, Route};
 
 #[derive(Clone, PartialEq)]
 pub struct Me {
@@ -90,6 +90,8 @@ pub struct Shared {
     /// A latency test is running; these servers have not answered yet.
     pub testing: bool,
     pub pending: Vec<&'static str>,
+    /// First hops whose whole route to the exit is being measured (the first hop list).
+    pub hops_pending: Vec<&'static str>,
     /// When the last latency test finished.
     pub tested_at: Option<Instant>,
     /// Detected country and its blocked lists, from launch on (also before signing in).
@@ -120,6 +122,7 @@ impl Shared {
         self.servers_gen = model.servers_gen;
         self.testing = model.testing;
         self.pending = model.pending.clone();
+        self.hops_pending = model.hops_pending.clone();
         self.tested_at = model.tested_at;
         self.region = model.region.clone();
         self.lan = model.lan;
@@ -203,9 +206,14 @@ pub struct Vpn {
     ticker: Option<Task<()>>,
     reload: Option<Task<()>>,
     pinger: Option<Task<()>>,
-    /// Cascade entry the last latency test went through, and the transport it measured first.
-    pinged_via: Option<&'static str>,
-    pinged_protocol: Protocol,
+    /// The first hop the last test measured the exits through (`None`: none chosen); another one needs a new
+    /// measurement.
+    measured_through: Option<&'static str>,
+    /// The transport routes were measured for; another one makes them stale.
+    measured_for: Protocol,
+    /// A test was asked for while one ran; whether it measures servers directly too.
+    retest: Option<bool>,
+    hop_tester: Option<Task<()>>,
     /// Transport, automatic cascades and server list generation the cascades were last planned for.
     planned: Option<(Protocol, bool, u32)>,
     /// The automatic cascade the running tunnel goes through; it stays shown until the next connect.
@@ -289,6 +297,7 @@ impl Vpn {
             servers_gen: 0,
             testing: false,
             pending: vec![],
+            hops_pending: vec![],
             tested_at: None,
             region: region::Summary {
                 country: location.as_ref().map(|l| l.country.clone()),
@@ -296,6 +305,7 @@ impl Vpn {
                 ..Default::default()
             },
         };
+        let measured_for = s.protocol;
         let mut this = Self {
             s,
             core: None,
@@ -307,8 +317,10 @@ impl Vpn {
             ticker: None,
             reload: None,
             pinger: None,
-            pinged_via: None,
-            pinged_protocol: Protocol::Tls,
+            measured_through: None,
+            measured_for,
+            retest: None,
+            hop_tester: None,
             planned: None,
             running_via: None,
             log: xray::Log::default(),
@@ -541,7 +553,7 @@ impl Vpn {
             .filter(|id| on && data::has_server(id) && parsed.servers.iter().all(|s| s.id != *id))
             .collect();
         parsed.servers.extend(self.gone.iter().map(|id| data::server(id).clone()));
-        data::set_servers(parsed.servers);
+        let changed = data::set_servers(parsed.servers);
         data::set_pings(self.gone.iter().map(|id| (*id, None)));
         for (id, e) in &self.exits {
             data::learn_exit(id, &e.ip, e.city.as_deref(), e.lat, e.lon);
@@ -556,6 +568,10 @@ impl Vpn {
         }
         self.s.recents.retain(|r| data::has_server(r));
         self.s.servers_gen += 1;
+        // Other servers, or the same ones with other keys: what was measured is stale.
+        if changed && self.pinger.is_some() {
+            self.test_pings(cx);
+        }
         self.start_pinger(cx);
         cx.notify();
         Ok(())
@@ -803,7 +819,7 @@ impl Vpn {
                 self.s.account = Some(Account { name: old.name, title: old.title, support: old.support, ..a });
                 cx.notify();
             }
-            // Cascade estimates change; the subscription stays.
+            // Node measurements rank the first hops tried for automatic cascades; the subscription stays.
             live::Event::Peers(p) => {
                 if data::set_peers(Some(p)) {
                     self.s.servers_gen += 1;
@@ -895,34 +911,38 @@ impl Vpn {
         self.s.servers_gen += 1;
         self.pinger = None;
         self.tester = None;
+        self.hop_tester = None;
+        self.retest = None;
+        self.measured_through = None;
         self.s.testing = false;
         self.s.pending.clear();
+        self.s.hops_pending.clear();
         cx.notify();
     }
 
     /// Servers the chosen transport does not reach directly go through another one (unless a first hop is chosen by
     /// hand); planned again when the transport, that choice or the servers and their latencies change.
     fn replan(&mut self) {
+        data::set_entry(self.s.entry_id);
         let key = (self.s.protocol, self.s.entry_id.is_none(), self.s.servers_gen);
         if self.planned != Some(key) {
             data::plan_cascades(key.0, key.1);
             self.planned = Some(key);
         }
         if let Some(via) = self.running_via.filter(|_| self.s.conn != Conn::Off && self.s.entry_id.is_none()) {
-            data::pin_cascade(self.s.server_id, via, self.s.protocol);
+            data::pin_cascade(self.s.server_id, via);
         }
     }
 
-    /// Servers without the chosen transport, and not reached through another, are hidden, so the exit and first hop
-    /// move off them.
+    /// The exit stays even without the chosen transport (it connects over its own); a first hop that cannot carry it
+    /// is dropped.
     pub fn keep_shown(&mut self) {
         self.planned = None;
         self.replan();
-        let p = self.s.protocol;
-        if !data::offered(p).iter().any(|s| s.id == self.s.server_id) {
-            self.s.server_id = data::fastest(p).id;
+        if !data::has_server(self.s.server_id) {
+            self.s.server_id = data::fastest().id;
         }
-        if self.s.entry_id.is_some_and(|e| !data::server(e).carries(p) || e == self.s.server_id) {
+        if self.s.entry_id.is_some_and(|e| !data::can_enter(e, self.s.server_id, self.s.protocol)) {
             self.s.entry_id = None;
         }
     }
@@ -1020,7 +1040,6 @@ impl Vpn {
                 self.bytes = None;
                 self.connected(cx);
                 self.lookup_exit(probe, cx);
-                self.retest_if_moved(cx);
             }
             Err(e) => {
                 self.s.conn = Conn::Off;
@@ -1184,6 +1203,16 @@ impl Vpn {
 
     /// Every model change: persist settings, and bring a running core in line with new rules.
     fn changed(&mut self, cx: &mut Context<Self>) {
+        // Which transport answers first and what a hop chains change with the transport; the exits' latencies are the
+        // ones through the chosen first hop.
+        if self.s.protocol != self.measured_for {
+            self.measured_for = self.s.protocol;
+            data::clear_routes();
+            self.planned = None;
+            self.test_pings(cx);
+        } else if self.pinger.is_some() && !self.s.testing && self.chosen_entry() != self.measured_through {
+            self.test(false, cx);
+        }
         self.replan();
         let settings = self.s.settings();
         if settings != self.saved {
@@ -1283,46 +1312,92 @@ impl Vpn {
         }));
     }
 
-    /// Measure every server with a real handshake, unless a test is already running. Connected, the running core
-    /// does it beside the tunnel; otherwise a throwaway core.
+    /// The first hop chosen by hand, unless it is the exit itself.
+    fn chosen_entry(&self) -> Option<&'static str> {
+        self.s.entry_id.filter(|e| *e != self.s.server_id)
+    }
+
+    /// Measure every server directly, then the routes through first hops (see `test`).
     pub fn test_pings(&mut self, cx: &mut Context<Self>) {
+        self.test(true, cx);
+    }
+
+    /// Measure with real handshakes: every server directly (`direct`), then every exit through the first hop chosen
+    /// by hand, or, without one, the exits the transport does not reach through a few candidate first hops
+    /// (automatic cascades). A test asked for while one runs follows it.
+    fn test(&mut self, direct: bool, cx: &mut Context<Self>) {
         let servers: Vec<_> = data::servers().into_iter().filter(|s| !self.gone.contains(&s.id)).collect();
-        if self.s.testing || servers.is_empty() {
+        if servers.is_empty() {
             return;
         }
-        let (via, entry) = match self.core.as_ref() {
-            Some(c) => (Some(c.ports.ping), c.entry),
-            None => (None, self.s.entry_id.filter(|e| *e != self.s.server_id).map(data::server)),
-        };
-        let rx = xray::ping_all(servers.clone(), self.s.protocol, entry, via);
-        self.pinged_via = entry.map(|e| e.id);
-        self.pinged_protocol = self.s.protocol;
+        if self.s.testing {
+            self.retest = Some(self.retest.unwrap_or(false) || direct);
+            return;
+        }
+        let p = self.s.protocol;
+        let entry = self.chosen_entry().and_then(data::find);
         self.s.testing = true;
         self.s.pending = servers.iter().map(|s| s.id).collect();
+        let running = self.core.as_ref().map(Core::running);
         self.tester = Some(cx.spawn(async move |this, cx| {
+            let mut complete = !direct;
+            if direct {
+                let rx = xray::measure(servers.iter().map(|s| Route::direct(s)).collect(), p, running);
+                let mut answered = 0;
+                while let Ok(got) = rx.recv().await {
+                    answered += got.is_ok() as usize;
+                    if this.update(cx, |this, cx| this.pinged(got, p, entry, cx)).is_err() {
+                        return;
+                    }
+                }
+                complete = answered == servers.len();
+            }
+            let Ok((routes, running)) = this.update(cx, |this, _| (this.hop_routes(entry, p), this.core.as_ref().map(Core::running))) else { return };
+            let rx = xray::measure(routes, p, running);
             while let Ok(got) = rx.recv().await {
-                if this.update(cx, |this, cx| this.pinged(got, via, cx)).is_err() {
+                if this.update(cx, |this, cx| this.routed(got, running, false, cx)).is_err() {
                     return;
                 }
             }
-            this.update(cx, |this, cx| this.tested(cx)).ok();
+            this.update(cx, |this, cx| {
+                this.measured_through = entry.map(|e| e.id);
+                this.tested(complete, cx);
+            })
+            .ok();
         }));
         cx.notify();
     }
 
-    fn pinged(&mut self, got: xray::Pinged, via: Option<u16>, cx: &mut Context<Self>) {
+    /// Routes through first hops a test measures: the chosen one to every exit it can carry, or, without one, a few
+    /// candidates for every exit the transport does not reach directly.
+    fn hop_routes(&self, entry: Option<&'static data::Server>, p: Protocol) -> Vec<Route> {
+        let servers = data::servers().into_iter().filter(|s| !self.gone.contains(&s.id));
+        match entry {
+            Some(e) => servers.filter(|x| data::can_enter(e.id, x.id, p)).map(|x| Route::through(e, x)).collect(),
+            None => servers.filter(|x| data::needs_cascade(x, p)).flat_map(|x| data::cascade_candidates(x, p, 3).into_iter().map(move |e| Route::through(e, x))).collect(),
+        }
+    }
+
+    fn pinged(&mut self, got: xray::Pinged, p: Protocol, entry: Option<&'static data::Server>, cx: &mut Context<Self>) {
         match got {
-            Ok((id, ms, first)) => {
-                self.s.pending.retain(|p| *p != id);
+            Ok(m) => {
+                let x = m.route.exit;
                 // A failure only counts if the core it went through is still the one running.
-                let gone = via.is_some() && self.core.as_ref().map(|c| c.ports.ping) != via;
-                if ms.is_some() || !gone {
-                    data::set_pings([(id, ms)]);
+                let gone = m.by.is_some() && self.core.as_ref().map(|c| c.ports.ping) != m.by;
+                if m.ms.is_some() || !gone {
+                    data::set_pings([(x.id, m.ms)]);
                     // Measured straight to the server: whether its transport itself gets through.
-                    let p = self.pinged_protocol;
-                    if self.pinged_via.is_none() && data::server(id).has(p) {
-                        data::set_direct([(id, p, first)]);
+                    if x.has(p) {
+                        data::set_direct([(x.id, p, m.first)]);
                     }
+                }
+                // Still pending when its route through a first hop is measured next.
+                let last = match entry {
+                    Some(e) => x.id == e.id,
+                    None => !data::needs_cascade(x, p),
+                };
+                if last {
+                    self.s.pending.retain(|id| *id != x.id);
                 }
             }
             Err(e) => self.s.error = Some(e),
@@ -1331,30 +1406,79 @@ impl Vpn {
         cx.notify();
     }
 
-    fn tested(&mut self, cx: &mut Context<Self>) {
+    /// A route through a first hop measured; `hops`: for the first hop list.
+    fn routed(&mut self, got: xray::Pinged, running: Option<xray::Running>, hops: bool, cx: &mut Context<Self>) {
+        match got {
+            Ok(xray::Measured { route: Route { entry: Some(e), exit: x }, ms, .. }) => {
+                // Measured beside a core that is gone (or came up): a failure says nothing about the route.
+                if ms.is_some() || self.core.as_ref().map(Core::running) == running {
+                    data::set_routes([((e.id, x.id), ms)]);
+                }
+                if hops {
+                    self.s.hops_pending.retain(|id| *id != e.id);
+                } else {
+                    self.s.pending.retain(|id| *id != x.id);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => self.s.error = Some(e),
+        }
+        self.s.servers_gen += 1;
+        cx.notify();
+    }
+
+    fn tested(&mut self, complete: bool, cx: &mut Context<Self>) {
         self.tester = None;
         self.s.testing = false;
-        // Every server reported (the test core started).
-        if self.s.pending.is_empty() {
+        if complete {
             self.s.tested_at = Some(Instant::now());
         }
         self.s.pending.clear();
         self.s.servers_gen += 1;
+        self.planned = None;
         self.replan();
         if self.s.conn == Conn::Off && self.s.recents.is_empty() && self.s.entry_id.is_none() {
-            self.s.server_id = data::fastest(self.s.protocol).id;
+            self.s.server_id = data::fastest().id;
         }
-        self.s.servers_gen += 1;
         cx.notify();
-        self.retest_if_moved(cx);
+        match self.retest.take() {
+            Some(direct) => self.test(direct, cx),
+            None if self.chosen_entry() != self.measured_through => self.test(false, cx),
+            None => {}
+        }
     }
 
-    /// Latencies are measured through the running core's first hop; another one makes them stale.
-    fn retest_if_moved(&mut self, cx: &mut Context<Self>) {
-        if let Some(core) = self.core.as_ref()
-            && self.pinged_via != core.entry.map(|e| e.id)
-        {
-            self.test_pings(cx);
+    /// Every first hop the exit can be chained inside, measured as the whole route to it (the first hop list).
+    /// Without `force` only the ones not measured yet.
+    pub fn measure_hops(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.hop_tester.is_some() {
+            return;
         }
+        let Some(exit) = data::find(self.s.server_id) else { return };
+        let p = self.s.protocol;
+        let hops: Vec<_> = data::first_hops(exit.id, p).into_iter().filter(|e| !self.gone.contains(&e.id) && (force || !data::route_measured(e.id, exit.id))).collect();
+        if hops.is_empty() {
+            return;
+        }
+        self.s.hops_pending = hops.iter().map(|h| h.id).collect();
+        let running = self.core.as_ref().map(Core::running);
+        let rx = xray::measure(hops.iter().map(|e| Route::through(e, exit)).collect(), p, running);
+        self.hop_tester = Some(cx.spawn(async move |this, cx| {
+            while let Ok(got) = rx.recv().await {
+                if this.update(cx, |this, cx| this.routed(got, running, true, cx)).is_err() {
+                    return;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.hop_tester = None;
+                this.s.hops_pending.clear();
+                this.planned = None;
+                this.replan();
+                this.s.servers_gen += 1;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 }

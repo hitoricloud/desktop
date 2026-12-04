@@ -17,7 +17,8 @@ pub const PALETTE_MAX_H: f32 = 48. + 400.;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Act {
     Go(&'static str),
-    Via(&'static str),
+    /// The first hop by hand; `None` goes straight to the exit (or through its automatic cascade).
+    Via(Option<&'static str>),
     Mode(RuleMode),
     Exit(Option<&'static str>),
     Through(Option<&'static str>),
@@ -79,12 +80,13 @@ impl Hitori {
         let q = self.search.read(cx).content.trim().to_owned();
         let groups = match mode {
             Mode::Exit | Mode::Entry => {
-                let act = |id| if mode == Mode::Entry { Act::Via(id) } else { Act::Go(id) };
-                // Only servers with the chosen transport; a first hop needs one that carries the next.
+                let act = |id| if mode == Mode::Entry { Act::Via(Some(id)) } else { Act::Go(id) };
+                // Every exit; as first hops the servers the exit's tunnel can run inside.
                 let p = self.s.protocol;
+                let exit = server(self.s.server_id);
                 let servers: Vec<&'static Server> = match mode {
-                    Mode::Entry => data::servers().into_iter().filter(|s| s.id != self.s.server_id && s.carries(p)).collect(),
-                    _ => data::offered(p),
+                    Mode::Entry => data::first_hops(exit.id, p),
+                    _ => data::servers(),
                 };
                 let recents: Vec<_> = self.s.recents.iter().filter(|id| servers.iter().any(|s| s.id == **id)).collect();
                 let mut g = vec![];
@@ -95,7 +97,19 @@ impl Hitori {
                     });
                     g.push((t!("palette.groups.recents").to_owned(), rows.collect()));
                 }
-                g.push((t!("palette.groups.all_countries", count = servers.len()), servers.into_iter().map(|s| country("", s, None, false, act(s.id))).collect()));
+                if mode == Mode::Entry {
+                    // No first hop chosen: straight to the exit, or through the automatic one when it does not answer directly.
+                    let row = match data::cascade(exit.id) {
+                        Some(c) => choice("automatic straight direct", "wand-sparkles", t!("palette.auto"), Some(t!("palette.auto_hint", via = format!("{} {}", c.via.country, c.via.tag()))), self.s.entry_id.is_none(), false, Act::Via(None)),
+                        None => choice("straight direct to exit", "move-right", t!("palette.straight_to_exit"), Some(exit.country.into()), self.s.entry_id.is_none(), false, Act::Via(None)),
+                    };
+                    g.push((t!("palette.groups.route").to_owned(), vec![row]));
+                }
+                let heading = match mode {
+                    Mode::Entry => t!("palette.groups.first_hops", exit = format!("{} {}", exit.country, exit.tag())),
+                    _ => t!("palette.groups.all_countries", count = servers.len()),
+                };
+                g.push((heading, servers.into_iter().map(|s| country("", s, None, false, act(s.id))).collect()));
                 if mode == Mode::Exit {
                     let hint = if self.s.testing { t!("palette.test_running") } else { t!("palette.test_every_server") };
                     g.push((t!("palette.groups.actions").to_owned(), vec![choice("test latency ping speed", "gauge", t!("palette.test_latency"), Some(hint.into()), false, self.s.testing, Act::Test)]));
@@ -151,8 +165,7 @@ impl Hitori {
         // Servers without the transport this rule uses are hidden, except the ones it already picked.
         let p = rule.protocol.unwrap_or(self.s.protocol);
         let mut exit = vec![choice("exit same as connection", "shield-check", t!("palette.same_as_connection"), Some(main_exit.country.into()), rule.exit.is_none(), off, Act::Exit(None))];
-        let offered = data::offered(p);
-        exit.extend(data::servers().into_iter().filter(|s| rule.exit == Some(s.id) || offered.iter().any(|o| o.id == s.id)).map(|s| country("exit ", s, Some(rule.exit == Some(s.id)), off, Act::Exit(Some(s.id)))));
+        exit.extend(data::servers().into_iter().map(|s| country("exit ", s, Some(rule.exit == Some(s.id)), off, Act::Exit(Some(s.id)))));
         let mut through = vec![choice("through straight to exit", "move-right", t!("palette.straight_to_exit"), Some(server(exit_id).country.into()), rule.via.is_none(), off, Act::Through(None))];
         through.extend(data::servers().into_iter().filter(|s| s.id != exit_id && (rule.via == Some(s.id) || s.carries(p))).map(|s| country("through ", s, Some(rule.via == Some(s.id)), off, Act::Through(Some(s.id)))));
         let mut proto = vec![choice("protocol same as connection", "zap", t!("palette.same_as_connection"), Some(self.s.protocol.label().into()), rule.protocol.is_none(), off, Act::Proto(None))];
@@ -167,6 +180,23 @@ impl Hitori {
             options.insert(0, kill);
         }
         vec![(t!("palette.groups.route").into(), route), (t!("palette.groups.exit").into(), exit), (t!("palette.groups.route_through").into(), through), (t!("palette.groups.protocol").into(), proto), (t!("palette.groups.options").into(), options)]
+    }
+
+    /// First hop list: the whole route through the server to the exit; otherwise the route a connection there would
+    /// take.
+    fn palette_ping(&self, s: &'static Server) -> String {
+        let (ms, pending, dead) = if self.palette == Some(Mode::Entry) {
+            let exit = self.s.server_id;
+            (data::route(s.id, exit), self.s.hops_pending.contains(&s.id), data::route_measured(s.id, exit))
+        } else {
+            (data::latency(s.id), self.s.pending.contains(&s.id), data::timed_out(s.id))
+        };
+        match ms {
+            Some(ms) => t!("palette.ping", ms = ms),
+            None if pending => "…".into(),
+            None if dead => t!("views.servers.offline").into(),
+            None => "—".into(),
+        }
     }
 
     pub fn palette_rows(&self, mode: Mode, cx: &gpui::App) -> Vec<Row> {
@@ -234,7 +264,7 @@ impl Hitori {
         let rule_app = self.palette.filter(|m| matches!(m, Mode::Rule(_) | Mode::Site(_)));
         match (act, rule_app) {
             (Act::Go(id), _) => self.go(id, window, cx),
-            (Act::Via(id), _) => self.via(Some(id), window, cx),
+            (Act::Via(id), _) => self.via(id, window, cx),
             (Act::Test, _) => self.test_pings(cx),
             (Act::Remove, Some(Mode::Site(s))) => {
                 self.site(s, None, cx);
@@ -371,7 +401,7 @@ impl Hitori {
             Look::Country { s, chosen } => {
                 let live = chosen.is_none() && self.s.server_id == s.id && self.s.conn != Conn::Off;
                 let entry = chosen.is_none() && self.s.entry_id == Some(s.id);
-                let ping = || div().xs().text_color(t.muted_fg).child(data::latency(s.id).map_or("—".to_owned(), |ms| t!("palette.ping", ms = ms))).into_any_element();
+                let ping = || div().xs().text_color(t.muted_fg).child(self.palette_ping(s)).into_any_element();
                 let mut v = vec![
                     flag(s.code, true, window).into_any_element(),
                     div()
